@@ -1,3 +1,5 @@
+# ED Shield Callout Piper worker - Copyright (C) 2026 Porkenbeans
+# SPDX-License-Identifier: GPL-3.0-or-later (additional terms: see NOTICE)
 """Persistent Piper TTS worker used by ed_shield_callout.py.
 
 Loads the ONNX voice model once, then synthesizes one WAV file per request.

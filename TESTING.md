@@ -9,7 +9,7 @@ layer 4 is the real end-to-end check in game.
 python -m unittest -v test_ed_shield_callout.py
 ```
 
-Expected: 77 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
+Expected: 78 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
 burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
 10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
@@ -23,9 +23,10 @@ selection (Kokoro default, Piper alternative, SAPI opt-in), the voice picker
 (catalog grouping, suffix resolution and ambiguity, localized audition lines,
 `voice`/`lang` in the worker request payload, `--voice` one-run override,
 config save that preserves other keys / creates a default config, scripted
-picker sessions for save/next/quit/preview), and the TTS queue/cache
-(drop-stale replacement, pre-render priority, WAV cache reuse, cache key
-separation).
+picker sessions for save/next/quit/preview), the copyright/license notices
+(`--version` output, `NOTICE` text, copyright + SPDX headers on every source
+file), and the TTS queue/cache (drop-stale replacement, pre-render priority,
+WAV cache reuse, cache key separation).
 
 ## 2. State machine dry run (no game, no audio)
 

@@ -1,3 +1,5 @@
+# ED Shield Callout Kokoro worker - Copyright (C) 2026 Porkenbeans
+# SPDX-License-Identifier: GPL-3.0-or-later (additional terms: see NOTICE)
 """Persistent Kokoro TTS worker used by ed_shield_callout.py.
 
 Loads the Kokoro ONNX model and voice embeddings once, then synthesizes one

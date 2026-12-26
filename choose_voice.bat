@@ -1,4 +1,5 @@
 @echo off
+rem ED Shield Callout - Copyright (C) 2026 Porkenbeans - GPL-3.0-or-later (additional terms: see NOTICE)
 setlocal
 title ED Shield Callout - Voice Picker
 cd /d "%~dp0"

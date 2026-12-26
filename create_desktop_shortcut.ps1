@@ -1,3 +1,5 @@
+# ED Shield Callout - Copyright (C) 2026 Porkenbeans
+# SPDX-License-Identifier: GPL-3.0-or-later (additional terms: see NOTICE)
 # Creates the shield icon (if missing) and a desktop shortcut "ED Shield Callout".
 # The shortcut starts ED-Shield-Callout.exe (no console window) when present;
 # otherwise it falls back to pythonw.exe running ed_shield_callout.py.

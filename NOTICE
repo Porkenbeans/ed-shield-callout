@@ -1,0 +1,34 @@
+ED Shield Callout
+Copyright (C) 2026 Porkenbeans
+https://github.com/Porkenbeans/ed-shield-callout
+
+This project is licensed under the GNU General Public License, version 3 or
+any later version (GPL-3.0-or-later). The full license text is in LICENSE.
+
+Additional terms (GPLv3 section 7(e) and 7(f)) for the original work authored
+by Porkenbeans - ed_shield_callout.py, test_ed_shield_callout.py,
+tts/kokoro_worker.py, tts/piper_worker.py, launcher/EDShieldCalloutLauncher.cs,
+the .bat/.ps1 scripts, README.md, TESTING.md, NOTICE, hud_screenshot.png and
+ed_shield_callout.ico:
+
+  1. Attribution. Any copy or modified version you distribute must keep this
+     NOTICE file, the copyright notice, the SPDX license identifier and the
+     project URL intact, and must not remove or alter them.
+
+  2. Mark changes. Modified versions must be clearly marked as modified and
+     must not be presented as the original ED Shield Callout or as an
+     official version of it.
+
+  3. Name and icon. The "ED Shield Callout" name, the shield icon
+     (ed_shield_callout.ico) and the project URL are reserved. The GPL grants
+     no right to use them to brand a modified version or to suggest
+     endorsement by, or origin from, the original author.
+
+These additional terms apply only to Porkenbeans' own contribution.
+Third-party components keep their own notices and licenses (see the Credits
+section of README.md).
+
+If you find a copy that has removed this notice or the license, strips the
+credit, or distributes a modified version as the original, report it to the
+copyright holder (open an issue at the project URL): it is a license
+violation and can be taken down.

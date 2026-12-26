@@ -1,3 +1,5 @@
+# ED Shield Callout tests - Copyright (C) 2026 Porkenbeans
+# SPDX-License-Identifier: GPL-3.0-or-later (additional terms: see NOTICE)
 """Offline tests for ed_shield_callout (no game required)."""
 from __future__ import annotations
 
@@ -855,15 +857,37 @@ class ConfigAndCliTests(unittest.TestCase):
     def test_version_and_sim_errors(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        with redirect_stdout(io.StringIO()):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
             with self.assertRaises(SystemExit) as ctx:
                 esc.main(["--version"])
             self.assertEqual(ctx.exception.code, 0)
+        version_out = buf.getvalue()
+        self.assertIn(f"ED Shield Callout {esc.APP_VERSION}", version_out)
+        self.assertIn("Copyright (C) 2026 Porkenbeans", version_out)
+        self.assertIn("GPL-3.0-or-later", version_out)
         err = io.StringIO()
         with redirect_stderr(err):
             rc = esc.main(["--simulate", "200"])
         self.assertEqual(rc, 2)
         self.assertIn("Simulation error", err.getvalue())
+
+    def test_notice_and_source_headers_carry_copyright(self) -> None:
+        root = Path(__file__).resolve().parent
+        notice = (root / "NOTICE").read_text(encoding="utf-8")
+        self.assertIn("Copyright (C) 2026 Porkenbeans", notice)
+        self.assertIn("GPLv3 section 7", notice)
+        self.assertIn("ed_shield_callout.ico", notice)
+        self.assertIn("license", notice.lower())
+        for rel in ("ed_shield_callout.py", "test_ed_shield_callout.py",
+                    "tts/kokoro_worker.py", "tts/piper_worker.py",
+                    "launcher/EDShieldCalloutLauncher.cs",
+                    "create_desktop_shortcut.ps1", "run_shield_callout.bat",
+                    "choose_voice.bat", "run_tests.bat", "launcher/build_launcher.bat"):
+            head = (root / rel).read_text(encoding="utf-8", errors="replace")[:600]
+            self.assertIn("Copyright (C) 2026 Porkenbeans", head, rel)
+            self.assertIn("GPL-3.0-or-later", head, rel)
+            self.assertIn("NOTICE", head, rel)
 
     def test_voice_cli_override_does_not_touch_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -607,7 +607,7 @@ python -m unittest -v test_ed_shield_callout.py
 python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 ```
 
-The 77 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
+The 78 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
 parsers, the threshold state machine (baseline, confirmation, burst crossing,
 hysteresis, shields-down, per-threshold warning phrases, the 10%..0% countdown
 and the 25%/50%/75%/100% recovery callouts with their own hysteresis), the
@@ -621,8 +621,9 @@ alternative, SAPI opt-in, rate mapping, voice listing), the voice picker
 (catalog grouping, suffix matching/ambiguity, localized audition lines,
 per-request `voice`/`lang` worker protocol, `--voice` one-run override,
 atomic `config.json` save preserving other keys, scripted picker sessions),
-and the TTS queue (drop-stale replacement, pre-render priority, WAV cache
-reuse, cache key separation by voice/speed).
+copyright/license notices (`--version` output, `NOTICE`, source headers), and
+the TTS queue (drop-stale replacement, pre-render priority, WAV cache reuse,
+cache key separation by voice/speed).
 
 ---
 
@@ -638,15 +639,48 @@ StatusManager layout. Verify with `--diagnose` in game.
 
 ---
 
-## License
+## License, credit and forks
+
+**Copyright (C) 2026 Porkenbeans** - https://github.com/Porkenbeans/ed-shield-callout
 
 This project is licensed under the **GNU General Public License v3.0 or later**
-(GPL-3.0-or-later) - see [`LICENSE`](LICENSE). The GPL license is required
-because the memory layout is derived from EliteDangerousAccess
-(GPL-3.0-or-later) and the bundled Piper TTS package is GPL-3.0. The launcher
-source (`launcher/EDShieldCalloutLauncher.cs`) and the prebuilt
+(GPL-3.0-or-later) - see [`LICENSE`](LICENSE). The GPL is required because the
+memory layout is derived from EliteDangerousAccess (GPL-3.0-or-later) and the
+bundled Piper TTS package is GPL-3.0. Every source file carries the copyright
+and `SPDX-License-Identifier: GPL-3.0-or-later` header, and `--version` prints
+the copyright and license too.
+
+`NOTICE` adds the terms allowed by GPLv3 section 7(e)-(f) for the original
+work: any copy or modified version you distribute must **keep the copyright
+notices, the SPDX headers, `NOTICE`, `LICENSE` and the project URL**, and
+modified versions must be **clearly marked as modified** and not presented as
+the original ED Shield Callout. The "ED Shield Callout" name, the shield icon
+(`ed_shield_callout.ico`) and the project URL are reserved - the GPL grants no
+right to use them to brand a fork or to suggest it is official.
+
+What that means in plain English:
+
+- **You may** study the code, run it, share the release zip unchanged, and
+  fork or modify it - as long as the fork stays under GPL-3.0-or-later, keeps
+  the copyright/license/NOTICE/URL intact, marks its changes, and publishes
+  its source under the same license.
+- **You may not** copy code, text, screenshots or the icon into a project that
+  drops the GPL license or the credit, relabel it as your own, sell it without
+  the corresponding GPL source, or present a modified version as the official
+  ED Shield Callout. Those are license violations (and copyright infringement),
+  and are reportable: send a DMCA takedown to the host (GitHub's DMCA form
+  takes the link to this repository and the infringing one) and/or report
+  impersonation/trademark misuse to GitHub. The old release tags and commit
+  history here are the evidence trail.
+- **Ideas are not copyrightable.** Someone who independently writes their own
+  shield callout from scratch - without copying this code, docs, icon or
+  audio - is not infringing; no license can stop that. What is protected is
+  this project's code, texts, assets and branding, and the GPL requires
+  anyone who builds on it to keep it open and keep the credit.
+
+The launcher source (`launcher/EDShieldCalloutLauncher.cs`) and the prebuilt
 `ED-Shield-Callout.exe` are part of the same project and carry the same
-license.
+license and copyright.
 
 ---
 

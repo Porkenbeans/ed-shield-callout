@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# ED Shield Callout - Copyright (C) 2026 Porkenbeans
+# SPDX-License-Identifier: GPL-3.0-or-later (additional terms: see NOTICE)
 """ED Shield Callout - speaks Elite Dangerous shield percentages over TTS.
 
 Elite Dangerous only announces shields online / offline. The exact shield
@@ -56,7 +58,10 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
+APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
+APP_LICENSE = "GPL-3.0-or-later"
+APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
 GAME_EXE = "EliteDangerous64.exe"
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = SCRIPT_DIR / "config.json"
@@ -4949,13 +4954,27 @@ def run_once(cfg: AppConfig, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _RawVersionAction(argparse.Action):
+    """``--version``: print the copyright/license block without argparse re-wrapping it."""
+
+    def __init__(self, option_strings: list[str], dest: str, **kwargs: Any):
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        print(f"{APP_NAME} {APP_VERSION}\n{APP_COPYRIGHT}\n"
+              f"License: {APP_LICENSE} (see LICENSE and NOTICE)\n{APP_URL}")
+        parser.exit()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ed_shield_callout.py",
         description="Speak Elite Dangerous shield percentages (75% / 50% / 25% ...) by reading "
                     "the live shield ratio from the game process (read-only).",
     )
-    parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
+    parser.add_argument("--version", action=_RawVersionAction,
+                        help="print version, copyright and license information and exit")
     parser.add_argument("--config", metavar="PATH",
                         help="config JSON path (default: config.json next to this script if present)")
     parser.add_argument("--simulate", metavar="VALUES",

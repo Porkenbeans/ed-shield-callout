@@ -1,3 +1,7 @@
+// ED Shield Callout - Copyright (C) 2026 Porkenbeans
+// SPDX-License-Identifier: GPL-3.0-or-later (additional terms: see NOTICE)
+// https://github.com/Porkenbeans/ed-shield-callout
+//
 // ED Shield Callout launcher - a tiny Windows GUI (WinExe) stub with no console window.
 //
 //   ED-Shield-Callout.exe                 starts live mode under pythonw.exe (silent, tray icon)
@@ -5,8 +9,6 @@
 //
 // Python 3.12 is located via ED_SHIELD_PYTHON, the standard installer folder, or the
 // "py -3.12" launcher. Build with launcher\build_launcher.bat (csc.exe from .NET Framework 4).
-//
-// Part of ED Shield Callout, licensed GPL-3.0-or-later.
 
 using System;
 using System.Diagnostics;
