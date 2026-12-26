@@ -91,6 +91,8 @@ The tray menu (shown whenever live mode runs without a console, or with
 | `Shields 88.4% - live` | Disabled status line (shows what the tool is doing). |
 | **Test voice** | Speaks the first three callouts through the configured voice. |
 | **Voice picker...** | Opens the voice picker in its own console; saving a new voice switches live speech on the fly (no restart). |
+| **Move HUD...** | Makes the HUD panel draggable: drag it anywhere on screen (all monitors) with the left mouse button - the new spot is saved to `config.json` the moment you release. Right-click the panel (or the menu item, which now reads **Lock HUD position**) to lock it click-through again. |
+| **Reset HUD position** | Puts the panel back at `hud.anchor` + `hud.margin_x` / `hud.margin_y` and saves. |
 | **Open log file** | Opens `ed_shield_callout.log` / your `log_file` in Notepad. |
 | **Quit ED Shield Callout** | Stops the tool cleanly. |
 
@@ -139,6 +141,7 @@ python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,4.5*2,0*2,25*2,
 | `--no-tts` | Print announcements only, no speech. |
 | `--hud` / `--no-hud` | Force the HUD overlay on / off for this run (overrides `hud.enabled`). |
 | `--hud-preview` | Show the HUD overlay with a ~13 s demo sequence and exit (no game or speech needed). |
+| `--move-hud` | Show the HUD panel in move mode: drag it anywhere on screen, right-click the panel to save `hud.position` / `hud.x` / `hud.y` to `config.json` and exit. |
 | `--tray` / `--no-tray` | Show the tray icon even in a console / suppress it. It is automatic when running without a console (`pythonw.exe`, `ED-Shield-Callout.exe`). |
 | `--quiet` / `--verbose` | Less / more console output (announcements are always printed). |
 | `--thresholds "90,75,50,25"` | Override thresholds for this run. |
@@ -157,10 +160,11 @@ in `launcher/EDShieldCalloutLauncher.cs`. It never opens a terminal:
   `--tray`, `--verbose`): starts `pythonw.exe ed_shield_callout.py ...` in the
   background and exits immediately. Speech, HUD and tray icon run silently.
 - **A console flag** (`--pick-voice`, `--test-tts`, `--list-voices`,
-  `--diagnose`, `--once`, `--simulate`, `--hud-preview`, `--help`,
-  `--version`): opens a console window for that mode and waits for it; the
+  `--diagnose`, `--once`, `--simulate`, `--hud-preview`, `--move-hud`,
+  `--help`, `--version`): opens a console window for that mode and waits for it; the
   picker / list / test modes wait for Enter before closing so you can read
-  the result.
+  the result, and `--move-hud` waits for Enter only when it is refused (for
+  example because live mode is already running).
 - It looks for Python 3.12 in this order: the `ED_SHIELD_PYTHON` environment
   variable (folder or exe path), `%LOCALAPPDATA%\Programs\Python\Python312`,
   `%ProgramFiles%\Python312`, `C:\Python312`, then `py -3.12`. If none is
@@ -339,6 +343,9 @@ accurate source is the player ship's `DefenceSystem` component inside
   },
   "hud": {
     "enabled": true,
+    "position": "anchor",
+    "x": 0,
+    "y": 0,
     "anchor": "bottom-left",
     "margin_x": 118,
     "margin_y": 300,
@@ -375,7 +382,9 @@ accurate source is the player ship's `DefenceSystem` component inside
 | `tts.drop_stale` | `true` (default): a newer announcement replaces a queued one that has not started speaking yet, so fast countdowns stay current. `false`: speak every queued line in order. |
 | `display.status_line`, `display.status_interval_s` | Periodic status line (shields, hull, shield MJ, ShieldsUp, fuel, armed warning thresholds, armed recovery thresholds). |
 | `hud.enabled` | Show the on-screen HUD overlay (default `true`; Windows only, Pillow is bundled). |
-| `hud.anchor` | Screen corner: `bottom-left` (default), `top-left`, `bottom-right`, `top-right`. |
+| `hud.position` | `"anchor"` (default: place it with `hud.anchor` + margins) or `"free"` (place it at the exact `hud.x` / `hud.y` pixel saved by dragging). |
+| `hud.x`, `hud.y` | Top-left pixel of the panel when `hud.position` is `"free"` (default 0). May be negative for monitors left of / above the primary; the panel is always clamped inside the virtual desktop (all monitors). |
+| `hud.anchor` | Screen corner: `bottom-left` (default), `top-left`, `bottom-right`, `top-right` (used when `hud.position` is `"anchor"`). |
 | `hud.margin_x`, `hud.margin_y` | Distance in pixels from the chosen corner (default 118 / 300, which sits above the native shield rings at 1080p-1440p). |
 | `hud.scale` | Size multiplier 0.5..3.0 (default 1.0). |
 | `hud.opacity` | Overall opacity 0.1..1.0 (default 0.95). |
@@ -418,6 +427,28 @@ borderless if you don't see it. Try it without launching the game:
 ```
 python ed_shield_callout.py --hud-preview
 ```
+
+### Moving the HUD anywhere on screen
+
+The panel can sit anywhere - on every monitor, not just the primary. Two ways:
+
+1. **Drag it live:** right-click the tray shield icon → **Move HUD...**. The
+   panel gets a cyan dashed outline and a `DRAG TO MOVE · RIGHT-CLICK TO LOCK`
+   footer, stops being click-through, and grabs the mouse pointer (the game
+   keeps focus - the tool never activates). Drag it anywhere with the left
+   mouse button; the spot is saved to `config.json` on release
+   (`"position": "free"`, `"x"`, `"y"`). **Right-click the panel** (or pick
+   **Lock HUD position** in the tray menu) to lock it click-through again.
+2. **Without the live loop:** run `--move-hud` (e.g.
+   `ED-Shield-Callout.exe --move-hud`). The panel appears in move mode at its
+   current spot; drag it, then right-click the panel to save and exit. If live
+   mode is already running, use the tray menu instead (you'll get a message
+   saying so).
+
+The position survives restarts and screen changes: the panel is always clamped
+so the whole panel stays visible on the virtual desktop. **Reset HUD position**
+in the tray menu (or set `"position": "anchor"`) snaps it back to
+`hud.anchor` + `hud.margin_x` / `hud.margin_y`.
 
 Pillow is bundled in `tts/pylibs`; if it is ever unavailable the tool logs a
 warning and keeps running voice-only. `--no-hud` disables the overlay for a
@@ -636,7 +667,7 @@ python -m unittest -v test_ed_shield_callout.py
 python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 ```
 
-The 80 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
+The 86 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
 parsers, the threshold state machine (baseline, confirmation, burst crossing,
 hysteresis, shields-down, per-threshold warning phrases, the 10%..0% countdown
 and the 25%/50%/75%/100% recovery callouts with their own hysteresis), the
@@ -644,8 +675,12 @@ memory reader with a synthetic game memory image (NPC vs player
 disambiguation, moving StatusManager slot, vtable corruption relock, entity
 change relock, sole-candidate fallback, slab size limit, lock-problem log
 throttling), Status.json/journal tailing, config validation (including the
-`hud` block, non-finite number rejection and HUD CLI flags), HUD frame
-rendering and state transitions, TTS engine selection (Kokoro default, Piper
+`hud` block and the new `position` / `x` / `y` keys, non-finite number
+rejection and HUD CLI flags), HUD frame rendering (including the move-mode
+hint frame) and state transitions, anchored/free HUD position helpers and
+clamping across monitors, HUD position persistence (`save_hud_position_to_config`
+preserving other keys, old configs without the new keys, reset to anchor),
+the move-mode API, TTS engine selection (Kokoro default, Piper
 alternative, SAPI opt-in, rate mapping, voice listing), the voice picker
 (catalog grouping, suffix matching/ambiguity, localized audition lines,
 per-request `voice`/`lang` worker protocol, `--voice` one-run override,

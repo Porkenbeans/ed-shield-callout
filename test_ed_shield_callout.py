@@ -1382,6 +1382,9 @@ class HudTests(unittest.TestCase):
     def test_hud_config_defaults(self) -> None:
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
         self.assertTrue(cfg.hud_enabled)
+        self.assertEqual(cfg.hud_position, "anchor")
+        self.assertEqual(cfg.hud_x, 0)
+        self.assertEqual(cfg.hud_y, 0)
         self.assertEqual(cfg.hud_anchor, "bottom-left")
         self.assertEqual(cfg.hud_margin_x, 118)
         self.assertEqual(cfg.hud_margin_y, 300)
@@ -1397,9 +1400,20 @@ class HudTests(unittest.TestCase):
                            "scale": 1.5, "opacity": 0.6, "show_hull": False,
                            "toast_seconds": 4.0, "hide_when_unfocused": True})
         cfg = esc.validate_config(raw)
+        self.assertEqual(cfg.hud_position, "anchor")
         self.assertEqual(cfg.hud_anchor, "top-right")
         self.assertEqual(cfg.hud_margin_x, 40)
         self.assertEqual(cfg.hud_margin_y, 24)
+        raw["hud"].update({"position": "free", "x": 500, "y": -40})
+        cfg = esc.validate_config(raw)
+        self.assertEqual(cfg.hud_position, "free")
+        self.assertEqual(cfg.hud_x, 500)
+        self.assertEqual(cfg.hud_y, -40)
+        # older configs without position/x/y merge onto the anchored defaults
+        del raw["hud"]["position"], raw["hud"]["x"], raw["hud"]["y"]
+        merged = esc._deep_merge(json.loads(json.dumps(esc.DEFAULT_CONFIG)), raw)
+        cfg = esc.validate_config(merged)
+        self.assertEqual((cfg.hud_position, cfg.hud_x, cfg.hud_y), ("anchor", 0, 0))
         self.assertEqual(cfg.hud_scale, 1.5)
         self.assertEqual(cfg.hud_opacity, 0.6)
         self.assertFalse(cfg.hud_show_hull)
@@ -1417,6 +1431,13 @@ class HudTests(unittest.TestCase):
             lambda h: h.__setitem__("toast_seconds", 0.1),
             lambda h: h.__setitem__("enabled", "yes"),
             lambda h: h.__setitem__("hide_when_unfocused", 1),
+            lambda h: h.__setitem__("position", "middle"),
+            lambda h: h.__setitem__("position", 1),
+            lambda h: h.__setitem__("x", "10"),
+            lambda h: h.__setitem__("x", 1.5),
+            lambda h: h.__setitem__("x", 30000),
+            lambda h: h.__setitem__("y", True),
+            lambda h: h.__setitem__("y", -30000),
         ):
             raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
             mutate(raw["hud"])
@@ -1439,10 +1460,142 @@ class HudTests(unittest.TestCase):
             self.assertTrue(esc.load_config(args).hud_enabled)
             args = esc.build_parser().parse_args(["--config", str(p), "--hud-preview"])
             self.assertTrue(esc.load_config(args).hud_enabled)
+            args = esc.build_parser().parse_args(["--config", str(p), "--move-hud"])
+            self.assertTrue(esc.load_config(args).hud_enabled)
             raw["hud"]["enabled"] = True
             p.write_text(json.dumps(raw), encoding="utf-8")
             args = esc.build_parser().parse_args(["--config", str(p), "--no-hud"])
             self.assertFalse(esc.load_config(args).hud_enabled)
+            self.assertTrue(esc.build_parser().parse_args(["--move-hud"]).move_hud)
+            self.assertFalse(esc.build_parser().parse_args([]).move_hud)
+
+    def test_hud_position_helpers(self) -> None:
+        w, h = esc.HUD_W, esc.HUD_TOAST_H + esc.HUD_GAP + esc.HUD_PANEL_H_HULL
+        self.assertEqual(esc.anchor_hud_position("bottom-left", 118, 300, w, h, 1920, 1080),
+                         (118, 1080 - 300 - h))
+        self.assertEqual(esc.anchor_hud_position("top-left", 118, 300, w, h, 1920, 1080), (118, 300))
+        self.assertEqual(esc.anchor_hud_position("top-right", 118, 300, w, h, 1920, 1080),
+                         (1920 - 118 - w, 300))
+        self.assertEqual(esc.anchor_hud_position("bottom-right", 118, 300, w, h, 1920, 1080),
+                         (1920 - 118 - w, 1080 - 300 - h))
+        self.assertEqual(esc.anchor_hud_position("bottom-left", 5000, 5000, w, h, 1920, 1080),
+                         (1920 - w, 0))
+        # free position: kept inside a single screen ...
+        self.assertEqual(esc.clamp_hud_position(500, 400, w, h, 0, 0, 1920, 1080), (500, 400))
+        self.assertEqual(esc.clamp_hud_position(-50, 200, w, h, 0, 0, 1920, 1080), (0, 200))
+        self.assertEqual(esc.clamp_hud_position(5000, 5000, w, h, 0, 0, 1920, 1080),
+                         (1920 - w, 1080 - h))
+        # ... and may use monitors left of / above the primary (negative origin)
+        self.assertEqual(esc.clamp_hud_position(-2000, 500, w, h, -1920, -200, 3840, 1280),
+                         (-1920, 500))
+        self.assertEqual(esc.clamp_hud_position(-100, 500, w, h, -1920, -200, 3840, 1280),
+                         (-100, 500))
+        self.assertEqual(esc.clamp_hud_position(9000, 9000, w, h, -1920, -200, 3840, 1280),
+                         (-1920 + 3840 - w, -200 + 1280 - h))
+
+    def test_save_hud_position_to_config_preserves_other_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            text = (
+                '{\n'
+                '  "thresholds": [90, 50],\n'
+                '  "phrases": {"50": "Half shields!"},\n'
+                '  "custom_note": "keep me",\n'
+                '  "hud": {\n'
+                '    "enabled": true,\n'
+                '    "position": "anchor",\n'
+                '    "x": 0,\n'
+                '    "y": 0,\n'
+                '    "anchor": "top-right",\n'
+                '    "margin_x": 40\n'
+                '  }\n'
+                '}\n'
+            )
+            p.write_text(text, encoding="utf-8")
+            esc.save_hud_position_to_config(p, position="free", x=321, y=654)
+            new_text = p.read_text(encoding="utf-8")
+            data = json.loads(new_text)
+            self.assertEqual((data["hud"]["position"], data["hud"]["x"], data["hud"]["y"]),
+                             ("free", 321, 654))
+            self.assertEqual(data["hud"]["anchor"], "top-right")
+            self.assertEqual(data["hud"]["margin_x"], 40)
+            self.assertEqual(data["thresholds"], [90, 50])
+            self.assertEqual(data["custom_note"], "keep me")
+            self.assertIn('"phrases": {"50": "Half shields!"}', new_text)
+            self.assertIn('"custom_note": "keep me"', new_text)
+            self.assertIn('"anchor": "top-right"', new_text)
+            self.assertFalse((Path(td) / "config.json.tmp").exists())
+            esc.save_hud_position_to_config(p, position="anchor")
+            data = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual((data["hud"]["position"], data["hud"]["x"], data["hud"]["y"]),
+                             ("anchor", 0, 0))
+            self.assertEqual(data["hud"]["anchor"], "top-right")
+
+    def test_save_hud_position_adds_keys_to_old_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "old.json"
+            p.write_text('{\n  "hud": {\n    "anchor": "top-left"\n  },\n  "custom": 1\n}\n',
+                         encoding="utf-8")
+            esc.save_hud_position_to_config(p, position="free", x=-12, y=34)
+            data = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(data["hud"]["anchor"], "top-left")
+            self.assertEqual((data["hud"]["position"], data["hud"]["x"], data["hud"]["y"]),
+                             ("free", -12, 34))
+            self.assertEqual(data["custom"], 1)
+            merged = esc._deep_merge(json.loads(json.dumps(esc.DEFAULT_CONFIG)), data)
+            cfg = esc.validate_config(merged)
+            self.assertEqual((cfg.hud_position, cfg.hud_x, cfg.hud_y), ("free", -12, 34))
+
+    def test_save_hud_position_creates_default_and_rejects_bad_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fresh = Path(td) / "new" / "config.json"
+            esc.save_hud_position_to_config(fresh, position="free", x=700, y=90)
+            data = json.loads(fresh.read_text(encoding="utf-8"))
+            self.assertEqual((data["hud"]["position"], data["hud"]["x"], data["hud"]["y"]),
+                             ("free", 700, 90))
+            self.assertEqual(data["hud"]["anchor"], "bottom-left")
+            cfg = esc.validate_config(data)
+            self.assertEqual((cfg.hud_position, cfg.hud_x, cfg.hud_y), ("free", 700, 90))
+            bad = Path(td) / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(esc.ConfigError):
+                esc.save_hud_position_to_config(bad, position="free", x=1, y=2)
+            self.assertEqual(bad.read_text(encoding="utf-8"), "{not json")
+            with self.assertRaises(esc.ConfigError):
+                esc.save_hud_position_to_config(bad, position="middle", x=1, y=2)
+            ok = Path(td) / "ok.json"
+            ok.write_text(json.dumps(esc.DEFAULT_CONFIG), encoding="utf-8")
+            with self.assertRaises(esc.ConfigError):
+                esc.save_hud_position_to_config(ok, position="free", x=1, y="2")  # type: ignore[arg-type]
+            with self.assertRaises(esc.ConfigError):
+                esc.save_hud_position_to_config(ok, position="free", x=30000, y=2)
+            self.assertEqual(json.loads(ok.read_text(encoding="utf-8"))["hud"]["position"], "anchor")
+
+    def test_hud_move_mode_api(self) -> None:
+        cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
+        hud = esc.HudOverlay(cfg)
+        self.assertFalse(hud.is_moving())
+        hud.toggle_move()
+        self.assertTrue(hud._want_move)
+        hud.toggle_move()
+        self.assertFalse(hud._want_move)
+        hud.begin_move()
+        self.assertTrue(hud._want_move)
+        hud.reset_position()
+        self.assertFalse(hud._want_move)
+        self.assertTrue(hud._want_reset)
+        self.assertFalse(hud.move_finished.is_set())
+        self.assertEqual(hud.error, "")
+        moved = []
+        hud2 = esc.HudOverlay(cfg, on_moved=lambda x, y: moved.append((x, y)))
+        hud2._move_dirty = False
+        hud2._commit_position()
+        self.assertEqual(moved, [])
+        hud2._x, hud2._y = 321, 123
+        hud2._move_dirty = True
+        hud2._commit_position()
+        self.assertEqual(moved, [(321, 123)])
+        self.assertEqual((hud2._position, hud2._free_x, hud2._free_y), ("free", 321, 123))
 
     def test_phrase_threshold(self) -> None:
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
@@ -1496,6 +1649,25 @@ class HudTests(unittest.TestCase):
                                        int(round(searching.size[1] * 1.5))))
 
     @unittest.skipUnless(esc._PIL_AVAILABLE, "Pillow not installed")
+    def test_render_hud_move_hint(self) -> None:
+        now = 1000.0
+        snap = esc.HudSnapshot(mode="live", ratio=1.0, hull_ratio=0.86, shield_max_mj=7195.0,
+                               armed_text="75, 50, 25, 10-1", restore_text="25, 50, 75, 100",
+                               ticks=(75.0, 50.0, 25.0, 10.0))
+        normal = esc.render_hud(snap, now, show_hull=True, toast_seconds=2.5)
+        hint = esc.render_hud(snap, now, show_hull=True, toast_seconds=2.5, move_hint=True)
+        self.assertEqual(hint.size, normal.size)
+        self.assertNotEqual(hint.tobytes(), normal.tobytes())
+        top_w = hint.size[0]
+        self.assertTrue(any(hint.getpixel((x, 1))[3] > 0 for x in range(top_w)))    # dashed outline
+        self.assertFalse(any(normal.getpixel((x, 1))[3] > 0 for x in range(top_w)))  # no toast -> transparent
+        self.assertNotEqual(hint.crop((0, 264, top_w, hint.size[1])).tobytes(),
+                            normal.crop((0, 264, top_w, normal.size[1])).tobytes())  # footer hint
+        scaled = esc.render_hud(snap, now, show_hull=True, toast_seconds=2.5,
+                                move_hint=True, scale=1.5)
+        self.assertEqual(scaled.size, (int(round(esc.HUD_W * 1.5)),
+                                       int(round(normal.size[1] * 1.5))))
+
     def test_hud_overlay_state_transitions(self) -> None:
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
         state = esc.make_state(cfg)

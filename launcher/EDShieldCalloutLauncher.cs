@@ -30,13 +30,13 @@ static class Launcher
     private static readonly string[] ConsoleFlags = new string[]
     {
         "--pick-voice", "--list-voices", "--test-tts", "--diagnose", "--once",
-        "--simulate", "--hud-preview", "--help", "-h", "--version",
+        "--simulate", "--hud-preview", "--move-hud", "--help", "-h", "--version",
     };
 
     // Quick CLI modes where the console should stay open until Enter is pressed.
     private static readonly string[] HoldFlags = new string[]
     {
-        "--pick-voice", "--list-voices", "--test-tts",
+        "--pick-voice", "--list-voices", "--test-tts", "--move-hud",
     };
 
     private static int Main(string[] args)

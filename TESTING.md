@@ -9,7 +9,7 @@ layer 4 is the real end-to-end check in game.
 python -m unittest -v test_ed_shield_callout.py
 ```
 
-Expected: 80 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
+Expected: 86 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
 burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
 10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
@@ -17,17 +17,20 @@ hysteresis), the memory reader against a synthetic image of the 4.5.0.2
 layout (NPC vs player selection, moving status slot, vtable corruption relock,
 entity change relock, sole-candidate fallback, slab size limit, lock-problem
 log throttling), Status.json/journal tailing, config validation (including the
-`hud` block, non-finite number rejection and `--hud` / `--no-hud` /
-`--hud-preview` flags), HUD frame rendering and state transitions, TTS engine
-selection (Kokoro default, Piper alternative, SAPI opt-in), the voice picker
-(catalog grouping, suffix resolution and ambiguity, localized audition lines,
-`voice`/`lang` in the worker request payload, `--voice` one-run override,
-config save that preserves other keys / creates a default config, scripted
-picker sessions for save/next/quit/preview), the copyright/license notices
-(`--version` output, `NOTICE` text, copyright + SPDX headers on every source
-file), detection of missing bundled TTS files with the "wrong download" help
-text, and the TTS queue/cache (drop-stale replacement, pre-render priority,
-WAV cache reuse, cache key separation).
+`hud` block with `position` / `x` / `y`, non-finite number rejection and
+`--hud` / `--no-hud` / `--hud-preview` / `--move-hud` flags), HUD frame
+rendering (normal and move-hint frames) and state transitions, anchored/free
+HUD position helpers with multi-monitor clamping, HUD position persistence
+(other keys preserved, old configs upgraded, reset to anchor), the move-mode
+API, TTS engine selection (Kokoro default, Piper alternative, SAPI opt-in),
+the voice picker (catalog grouping, suffix resolution and ambiguity, localized
+audition lines, `voice`/`lang` in the worker request payload, `--voice`
+one-run override, config save that preserves other keys / creates a default
+config, scripted picker sessions for save/next/quit/preview), the
+copyright/license notices (`--version` output, `NOTICE` text, copyright + SPDX
+headers on every source file), detection of missing bundled TTS files with the
+"wrong download" help text, and the TTS queue/cache (drop-stale replacement,
+pre-render priority, WAV cache reuse, cache key separation).
 
 ## 2. State machine dry run (no game, no audio)
 
@@ -71,6 +74,46 @@ red warning toasts, the `SHIELDS OFFLINE` banner at 0%, and cyan recovery
 toasts. It should never steal focus or block clicks. `--hud-preview --no-hud`
 is rejected by design (`--hud-preview` forces the HUD on). In live mode the
 panel shows `SEARCHING FOR SHIP` until the game locks, then live values.
+
+## 2c. Moving the HUD (no game)
+
+Standalone move mode:
+
+```powershell
+python ed_shield_callout.py --move-hud --config "$env:TEMP\esc_move_test.json"
+```
+
+- The panel appears at its current spot (bottom-left by default) with a cyan
+  dashed outline and the footer replaced by `DRAG TO MOVE · RIGHT-CLICK TO LOCK`.
+- Left-drag the panel: it follows the cursor (four-arrow cursor), can cross on
+  to any monitor, and stops fully on-screen at the desktop edges. Releasing
+  prints `HUD position saved: x=... y=... -> <config path>` and the config file
+  gets `"position": "free"`, `"x"`, `"y"` under `hud` (other keys/formatting
+  untouched).
+- Right-click the panel: the highlight disappears, click-through is restored,
+  and `--move-hud` exits `0` (the console closes).
+- Run it again with the same config: the panel starts at the saved position.
+- `--move-hud` while live mode is already running prints `ED Shield Callout is
+  already running. Right-click the tray shield icon and choose 'Move HUD...'...`
+  and exits `2` (use the tray menu instead). Started through
+  `ED-Shield-Callout.exe --move-hud`, it waits for Enter before the console
+  closes so the message can be read.
+
+Live mode (tray icon):
+
+- Tray → **Move HUD...**: panel shows the dashed outline + footer hint; the log
+  says `HUD move mode on - drag the panel with the left mouse button...`.
+- Drag, release: log `HUD position saved: x=..., y=... (config.json).`; tray
+  menu now shows **Lock HUD position** instead of **Move HUD...**.
+- Right-click the panel (or tray → **Lock HUD position**): outline/hint gone,
+  clicks pass through to the game again; dragging/clicking the panel in move
+  mode never activates the tool or touches the game underneath.
+- Tray → **Reset HUD position**: panel jumps back to `hud.anchor` + margins,
+  config `hud.position` becomes `"anchor"` (`x`/`y` zeroed), log
+  `HUD position reset to the configured corner (hud.anchor).`
+- Hand-edit `"position": "free", "x": 15000, "y": -15000`: the panel starts
+  clamped to the bottom-right corner of the virtual desktop rather than
+  off-screen.
 
 ## 3. Speech tests (audio, no game)
 
@@ -146,9 +189,10 @@ Start-Process .\ED-Shield-Callout.exe -ArgumentList --version -Wait -PassThru
   ...`, `Speech ready ...`, `HUD overlay ready.`, `Tray icon ready ...`,
   `Waiting for EliteDangerous64.exe to start...`.
 - The shield icon appears in the system tray; right-click shows the status
-  line, **Test voice**, **Voice picker...**, **Open log file**, **Quit ED
-  Shield Callout**. Test voice speaks the 75/50/25 lines; Open log opens the
-  log in Notepad; Quit stops the pythonw process and removes the icon.
+  line, **Test voice**, **Voice picker...**, **Move HUD...**, **Reset HUD
+  position**, **Open log file**, **Quit ED Shield Callout**. Test voice speaks
+  the 75/50/25 lines; Open log opens the log in Notepad; Quit stops the
+  pythonw process and removes the icon.
 - Launching a second `ED-Shield-Callout.exe` shows the "already running"
   message box instead of starting a second instance.
 - `run_shield_callout.bat` with no arguments does the same (via `pythonw.exe`,

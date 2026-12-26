@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
 APP_LICENSE = "GPL-3.0-or-later"
 APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
@@ -2487,6 +2487,44 @@ def _fit_font(draw, text: str, kind: str, size: int, max_width: float, min_size:
     return _hud_font(kind, min_size)
 
 
+def _dashed_rect(draw, box: tuple[int, int, int, int], fill, *, width: int = 2,
+                 dash: int = 9, gap: int = 6) -> None:
+    """Dashed rectangle outline (Pillow has no dashed stroke)."""
+    x0, y0, x1, y1 = box
+    x = x0
+    while x < x1:
+        draw.line((x, y0, min(x + dash, x1), y0), fill=fill, width=width)
+        draw.line((x, y1, min(x + dash, x1), y1), fill=fill, width=width)
+        x += dash + gap
+    y = y0
+    while y < y1:
+        draw.line((x0, y, x0, min(y + dash, y1)), fill=fill, width=width)
+        draw.line((x1, y, x1, min(y + dash, y1)), fill=fill, width=width)
+        y += dash + gap
+
+
+def anchor_hud_position(anchor: str, margin_x: int, margin_y: int,
+                        w: int, h: int, sw: int, sh: int) -> tuple[int, int]:
+    """Top-left pixel for a corner-anchored HUD of size w x h on an sw x sh screen."""
+    if anchor == "top-left":
+        x, y = margin_x, margin_y
+    elif anchor == "top-right":
+        x, y = sw - margin_x - w, margin_y
+    elif anchor == "bottom-right":
+        x, y = sw - margin_x - w, sh - margin_y - h
+    else:
+        x, y = margin_x, sh - margin_y - h
+    return max(0, min(x, max(0, sw - w))), max(0, min(y, max(0, sh - h)))
+
+
+def clamp_hud_position(x: int, y: int, w: int, h: int,
+                       vx: int, vy: int, vw: int, vh: int) -> tuple[int, int]:
+    """Clamp a free HUD top-left so the whole panel stays inside the screen rect."""
+    x = max(vx, min(int(x), max(vx, vx + vw - w)))
+    y = max(vy, min(int(y), max(vy, vy + vh - h)))
+    return x, y
+
+
 @dataclass
 class HudSnapshot:
     mode: str = "searching"          # "searching" | "live"
@@ -2507,8 +2545,11 @@ class HudSnapshot:
 
 
 def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds: float,
-               opacity: float = 0.95, scale: float = 1.0):
-    """Render one HUD frame (RGBA) at 1x, then apply opacity and scale."""
+               opacity: float = 0.95, scale: float = 1.0, move_hint: bool = False):
+    """Render one HUD frame (RGBA) at 1x, then apply opacity and scale.
+
+    ``move_hint`` draws the "drag to move" mode frame (dashed outline + footer
+    hint instead of the armed/restore lists)."""
     panel_h = HUD_PANEL_H_HULL if show_hull else HUD_PANEL_H_NO_HULL
     total_h = HUD_TOAST_H + HUD_GAP + panel_h
     img = Image.new("RGBA", (HUD_W, total_h), (0, 0, 0, 0))
@@ -2675,24 +2716,34 @@ def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds:
     # footer
     draw.line((22, sep_y, HUD_W - 22, sep_y), fill=(*accent, 60), width=1)
     fy = sep_y + 14
-    f_foot = _hud_font("regular", 10)
-    f_foot_b = _hud_font("bold", 10)
-    armed = snap.armed_text if (not searching and snap.armed_text and snap.armed_text != "(none)") else "—"
-    restore = snap.restore_text if (not searching and snap.restore_text and snap.restore_text != "(none)") else "—"
-    right_text = "RESTORE " + restore
-    right_w = _tracked_width(draw, right_text, f_foot, 1.4)
-    left_max = HUD_W - 44 - right_w - 14
-    left_text = "ARMED " + armed
-    size = 10
-    while size > 7 and _tracked_width(draw, left_text, _hud_font("regular", size), 1.4) > left_max:
-        size -= 1
-    f_left = _hud_font("regular", size)
-    f_left_b = _hud_font("bold", size)
-    x = _text_tracked(draw, (22, fy), "ARMED ", f_left, dim_col, 1.4)
-    _text_tracked(draw, (x + 2, fy), armed, f_left_b, (*main_col[:3], 220), 1.4)
-    rx = HUD_W - 22 - right_w
-    rx = _text_tracked(draw, (rx, fy), "RESTORE ", f_foot, dim_col, 1.4)
-    _text_tracked(draw, (rx + 2, fy), restore, f_foot_b, (*main_col[:3], 220), 1.4)
+    if move_hint:
+        hint = "DRAG TO MOVE  ·  RIGHT-CLICK TO LOCK"
+        f_hint = _hud_font("bold", 11)
+        hint_w = _tracked_width(draw, hint, f_hint, 1.3)
+        _text_tracked(draw, ((HUD_W - hint_w) / 2.0, fy), hint, f_hint,
+                      (*HUD_CYAN_TEXT, 255), 1.3)
+    else:
+        f_foot = _hud_font("regular", 10)
+        f_foot_b = _hud_font("bold", 10)
+        armed = snap.armed_text if (not searching and snap.armed_text and snap.armed_text != "(none)") else "—"
+        restore = snap.restore_text if (not searching and snap.restore_text and snap.restore_text != "(none)") else "—"
+        right_text = "RESTORE " + restore
+        right_w = _tracked_width(draw, right_text, f_foot, 1.4)
+        left_max = HUD_W - 44 - right_w - 14
+        left_text = "ARMED " + armed
+        size = 10
+        while size > 7 and _tracked_width(draw, left_text, _hud_font("regular", size), 1.4) > left_max:
+            size -= 1
+        f_left = _hud_font("regular", size)
+        f_left_b = _hud_font("bold", size)
+        x = _text_tracked(draw, (22, fy), "ARMED ", f_left, dim_col, 1.4)
+        _text_tracked(draw, (x + 2, fy), armed, f_left_b, (*main_col[:3], 220), 1.4)
+        rx = HUD_W - 22 - right_w
+        rx = _text_tracked(draw, (rx, fy), "RESTORE ", f_foot, dim_col, 1.4)
+        _text_tracked(draw, (rx + 2, fy), restore, f_foot_b, (*main_col[:3], 220), 1.4)
+
+    if move_hint:
+        _dashed_rect(draw, (1, 1, HUD_W - 2, total_h - 2), (*HUD_CYAN, 235), width=2)
 
     if opacity < 0.999:
         r, g, b, a = img.split()
@@ -2796,6 +2847,16 @@ if os.name == "nt":
     _user32.GetSystemMetrics.restype = ctypes.c_int
     _user32.GetForegroundWindow.argtypes = []
     _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    _user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    _user32.SetCapture.argtypes = [wintypes.HWND]
+    _user32.SetCapture.restype = wintypes.HWND
+    _user32.ReleaseCapture.argtypes = []
+    _user32.ReleaseCapture.restype = wintypes.BOOL
+    _user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadCursorW.restype = wintypes.HANDLE
+    _user32.SetCursor.argtypes = [wintypes.HANDLE]
+    _user32.SetCursor.restype = wintypes.HANDLE
     _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -2834,6 +2895,33 @@ if os.name == "nt":
     _WM_NCHITTEST = 0x0084
     _WM_QUIT = 0x0012
     _HTTRANSPARENT = -1
+    _HTCLIENT = 1
+    _WM_MOUSEACTIVATE = 0x0021
+    _MA_NOACTIVATE = 3
+    _WM_SETCURSOR = 0x0020
+    _WM_MOUSEMOVE = 0x0200
+    _WM_LBUTTONDOWN = 0x0201
+    _WM_LBUTTONUP = 0x0202
+    _WM_RBUTTONUP = 0x0205
+    _WM_CAPTURECHANGED = 0x0215
+    _GWL_EXSTYLE = -20
+    _SWP_NOSIZE = 0x0001
+    _SWP_NOZORDER = 0x0004
+    _SWP_NOMOVE = 0x0002
+    _SWP_FRAMECHANGED = 0x0020
+    _IDC_SIZEALL = 32646
+    _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN = 76, 77
+    _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 78, 79
+
+    def _virtual_screen_rect() -> tuple[int, int, int, int]:
+        """(x, y, width, height) of the whole virtual desktop (all monitors)."""
+        vx = _user32.GetSystemMetrics(_SM_XVIRTUALSCREEN)
+        vy = _user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+        vw = _user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)
+        vh = _user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)
+        if vw <= 0 or vh <= 0:
+            return 0, 0, _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
+        return int(vx), int(vy), int(vw), int(vh)
 
     def _enable_dpi_awareness() -> None:
         try:
@@ -2925,7 +3013,6 @@ if os.name == "nt":
     _TPM_RIGHTBUTTON, _TPM_RETURNCMD = 0x2, 0x100
     _WM_CLOSE = 0x0010
     _WM_NULL = 0x0
-    _WM_RBUTTONUP, _WM_LBUTTONUP = 0x0205, 0x0202
     _IDI_APPLICATION = 32512
 
 
@@ -2937,13 +3024,18 @@ class TrayIcon:
     MENU_VOICE = 2
     MENU_LOG = 3
     MENU_QUIT = 4
+    MENU_MOVE = 5
+    MENU_RESET_HUD = 6
 
     def __init__(self, *, icon_path: str | Path | None = None,
                  tooltip: str = "ED Shield Callout", has_log: bool = False,
+                 has_hud: bool = False, hud_moving: Any = None,
                  log_warn: Any = None):
         self._icon_path = Path(icon_path) if icon_path else None
         self._tooltip = str(tooltip)[:127]
         self._has_log = bool(has_log)
+        self._has_hud = bool(has_hud)
+        self._hud_moving = hud_moving
         self._log_warn = log_warn or (lambda _m: None)
         self._status = "Running"
         self._actions: queue.Queue[str] = queue.Queue()
@@ -2984,7 +3076,8 @@ class TrayIcon:
             self._thread = None
 
     def get_action(self) -> str | None:
-        """Return the next menu action (``test`` / ``voice`` / ``log`` / ``quit``) or None."""
+        """Return the next menu action (``test`` / ``voice`` / ``move`` / ``reset_hud`` /
+        ``log`` / ``quit``) or None."""
         try:
             return self._actions.get_nowait()
         except queue.Empty:
@@ -3040,6 +3133,16 @@ class TrayIcon:
             _user32.AppendMenuW(menu, _MF_SEPARATOR, 0, None)
             _user32.AppendMenuW(menu, _MF_STRING, self.MENU_TEST, "Test voice")
             _user32.AppendMenuW(menu, _MF_STRING, self.MENU_VOICE, "Voice picker...")
+            if self._has_hud:
+                moving = False
+                if self._hud_moving is not None:
+                    try:
+                        moving = bool(self._hud_moving())
+                    except Exception:
+                        moving = False
+                _user32.AppendMenuW(menu, _MF_STRING, self.MENU_MOVE,
+                                    "Lock HUD position" if moving else "Move HUD...")
+                _user32.AppendMenuW(menu, _MF_STRING, self.MENU_RESET_HUD, "Reset HUD position")
             if self._has_log:
                 _user32.AppendMenuW(menu, _MF_STRING, self.MENU_LOG, "Open log file")
             _user32.AppendMenuW(menu, _MF_SEPARATOR, 0, None)
@@ -3051,6 +3154,7 @@ class TrayIcon:
                 menu, _TPM_RIGHTBUTTON | _TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None))
             _user32.PostMessageW(hwnd, _WM_NULL, 0, 0)
             mapping = {self.MENU_TEST: "test", self.MENU_VOICE: "voice",
+                       self.MENU_MOVE: "move", self.MENU_RESET_HUD: "reset_hud",
                        self.MENU_LOG: "log", self.MENU_QUIT: "quit"}
             action = mapping.get(command)
             if action:
@@ -3168,14 +3272,18 @@ def _release_single_instance() -> None:
 class HudOverlay:
     """Click-through, top-most layered window that mirrors the shield state."""
 
-    def __init__(self, cfg: "AppConfig", *, log_info=None, log_warn=None):
+    def __init__(self, cfg: "AppConfig", *, log_info=None, log_warn=None, on_moved=None):
         self._cfg = cfg
         self._log_info = log_info or (lambda _m: None)
         self._log_warn = log_warn or (lambda _m: None)
+        self._on_moved = on_moved
         self._toast_seconds = cfg.hud_toast_seconds
         self._show_hull = cfg.hud_show_hull
         self._opacity = cfg.hud_opacity
         self._scale = cfg.hud_scale
+        self._position = cfg.hud_position
+        self._free_x = cfg.hud_x
+        self._free_y = cfg.hud_y
         self._anchor = cfg.hud_anchor
         self._margin_x = cfg.hud_margin_x
         self._margin_y = cfg.hud_margin_y
@@ -3203,6 +3311,17 @@ class HudOverlay:
         self._mem_dc = None
         self._hbmp = None
         self._bits = None
+        # -- move mode (drag the panel around; set on the HUD thread) --------
+        self._ex_style = 0
+        self._want_move = False
+        self._want_reset = False
+        self._move_mode = False
+        self._dragging = False
+        self._drag_dx = 0
+        self._drag_dy = 0
+        self._move_dirty = False
+        self._move_cursor = None
+        self.move_finished = threading.Event()
 
     # -- public API (main thread) -------------------------------------------
     def start(self) -> bool:
@@ -3278,6 +3397,34 @@ class HudOverlay:
             self._thread.join(timeout=3.0)
             self._thread = None
 
+    @property
+    def error(self) -> str:
+        """Non-empty when the HUD thread stopped because of an error."""
+        return self._error
+
+    def begin_move(self) -> None:
+        """Enter move mode: the panel becomes draggable (left drag, right-click locks)."""
+        with self._lock:
+            self._want_move = True
+
+    def end_move(self) -> None:
+        """Leave move mode and go back to click-through."""
+        with self._lock:
+            self._want_move = False
+
+    def toggle_move(self) -> None:
+        with self._lock:
+            self._want_move = not self._want_move
+
+    def is_moving(self) -> bool:
+        return self._move_mode
+
+    def reset_position(self) -> None:
+        """Snap the panel back to its configured corner (hud.anchor / margins) and lock."""
+        with self._lock:
+            self._want_reset = True
+            self._want_move = False
+
     # -- HUD thread ----------------------------------------------------------
     def _snapshot(self) -> HudSnapshot:
         with self._lock:
@@ -3312,10 +3459,18 @@ class HudOverlay:
                     _user32.DispatchMessageW(ctypes.byref(msg))
                 if self._stop.is_set():
                     break
+                with self._lock:
+                    want_move = self._want_move
+                    want_reset = self._want_reset
+                    self._want_reset = False
+                if want_reset:
+                    self._apply_reset_position()
+                if want_move != self._move_mode:
+                    self._set_move_mode(want_move)
                 snap = self._snapshot()
                 now = time.monotonic()
                 want_visible = True
-                if self._hide_unfocused:
+                if self._hide_unfocused and not self._move_mode:
                     pid = self._game_pid
                     want_visible = pid is not None and _foreground_pid() == pid
                 if want_visible != self._visible:
@@ -3327,11 +3482,13 @@ class HudOverlay:
                     key = (snap.mode, round(snap.ratio, 4), snap.hull_ratio, snap.shield_max_mj,
                            snap.shields_up, snap.armed_text, snap.restore_text, snap.warning,
                            snap.offline, snap.toast_text, snap.toast_kind, toast_active,
-                           progress, snap.hot_threshold)
+                           progress, snap.hot_threshold, self._move_mode,
+                           self._x, self._y)
                     if key != last_key:
                         img = render_hud(snap, now, show_hull=self._show_hull,
                                          toast_seconds=self._toast_seconds,
-                                         opacity=self._opacity, scale=self._scale)
+                                         opacity=self._opacity, scale=self._scale,
+                                         move_hint=self._move_mode)
                         self._present(img)
                         last_key = key
                 time.sleep(0.016)
@@ -3342,13 +3499,99 @@ class HudOverlay:
 
     def _on_message(self, hwnd, msg, wparam, lparam):
         if msg == _WM_NCHITTEST:
-            return _HTTRANSPARENT
+            return _HTCLIENT if self._move_mode else _HTTRANSPARENT
+        if msg == _WM_MOUSEACTIVATE:
+            if self._move_mode:
+                return _MA_NOACTIVATE
+            return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        if msg == _WM_SETCURSOR:
+            if self._move_mode and (int(lparam) & 0xFFFF) == _HTCLIENT:
+                if self._move_cursor:
+                    _user32.SetCursor(self._move_cursor)
+                return 1
+            return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        if msg == _WM_LBUTTONDOWN and self._move_mode:
+            pt = wintypes.POINT()
+            _user32.GetCursorPos(ctypes.byref(pt))
+            self._drag_dx = int(pt.x) - self._x
+            self._drag_dy = int(pt.y) - self._y
+            self._dragging = True
+            _user32.SetCapture(hwnd)
+            return 0
+        if msg == _WM_MOUSEMOVE and self._dragging:
+            pt = wintypes.POINT()
+            _user32.GetCursorPos(ctypes.byref(pt))
+            nx, ny = clamp_hud_position(int(pt.x) - self._drag_dx, int(pt.y) - self._drag_dy,
+                                        self._w, self._h, *_virtual_screen_rect())
+            if (nx, ny) != (self._x, self._y):
+                self._x, self._y = nx, ny
+                self._move_dirty = True
+            return 0
+        if msg == _WM_LBUTTONUP and self._dragging:
+            self._dragging = False
+            _user32.ReleaseCapture()
+            self._commit_position()
+            return 0
+        if msg == _WM_CAPTURECHANGED:
+            if self._dragging:
+                self._dragging = False
+                self._commit_position()
+            return 0
+        if msg == _WM_RBUTTONUP and self._move_mode:
+            with self._lock:
+                self._want_move = False
+            self._set_move_mode(False)
+            return 0
         if msg == _WM_ERASEBKGND:
             return 1
         if msg == _WM_DESTROY:
             _user32.PostQuitMessage(0)
             return 0
         return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    # -- move mode (all on the HUD thread) -----------------------------------
+    def _set_move_mode(self, on: bool) -> None:
+        if on == self._move_mode:
+            return
+        self._move_mode = on
+        if on:
+            self.move_finished.clear()
+            self._ex_style &= ~_WS_EX_TRANSPARENT
+        else:
+            self._ex_style |= _WS_EX_TRANSPARENT
+            if self._dragging:
+                self._dragging = False
+                _user32.ReleaseCapture()
+            self._commit_position()
+            self.move_finished.set()
+        if self._hwnd:
+            _user32.SetWindowLongPtrW(self._hwnd, _GWL_EXSTYLE, self._ex_style)
+            _user32.SetWindowPos(self._hwnd, None, 0, 0, 0, 0,
+                                 _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOZORDER
+                                 | _SWP_NOACTIVATE | _SWP_FRAMECHANGED)
+
+    def _commit_position(self) -> None:
+        if not self._move_dirty:
+            return
+        self._move_dirty = False
+        self._position = "free"
+        self._free_x, self._free_y = self._x, self._y
+        if self._on_moved is not None:
+            try:
+                self._on_moved(self._x, self._y)
+            except Exception as exc:  # saving must never kill the HUD thread
+                self._log_warn(f"Could not save HUD position: {exc}")
+
+    def _apply_reset_position(self) -> None:
+        self._position = "anchor"
+        self._move_dirty = False
+        sw = _user32.GetSystemMetrics(0)
+        sh = _user32.GetSystemMetrics(1)
+        self._x, self._y = anchor_hud_position(self._anchor, self._margin_x, self._margin_y,
+                                               self._w, self._h, sw, sh)
+        if self._dragging:
+            self._dragging = False
+            _user32.ReleaseCapture()
 
     def _create_window(self) -> None:
         _enable_dpi_awareness()
@@ -3376,20 +3619,17 @@ class HudOverlay:
         self._h = max(1, int(round(total_h * self._scale)))
         sw = _user32.GetSystemMetrics(0)
         sh = _user32.GetSystemMetrics(1)
-        if self._anchor == "top-left":
-            x, y = self._margin_x, self._margin_y
-        elif self._anchor == "top-right":
-            x, y = sw - self._margin_x - self._w, self._margin_y
-        elif self._anchor == "bottom-right":
-            x, y = sw - self._margin_x - self._w, sh - self._margin_y - self._h
+        if self._position == "free":
+            self._x, self._y = clamp_hud_position(self._free_x, self._free_y, self._w, self._h,
+                                                  *_virtual_screen_rect())
         else:
-            x, y = self._margin_x, sh - self._margin_y - self._h
-        self._x = max(0, min(x, max(0, sw - self._w)))
-        self._y = max(0, min(y, max(0, sh - self._h)))
+            self._x, self._y = anchor_hud_position(self._anchor, self._margin_x, self._margin_y,
+                                                   self._w, self._h, sw, sh)
 
-        ex = (_WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW
-              | _WS_EX_NOACTIVATE | _WS_EX_TOPMOST)
-        hwnd = _user32.CreateWindowExW(ex, self._class_name, "ED Shield Callout HUD", _WS_POPUP,
+        self._ex_style = (_WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW
+                          | _WS_EX_NOACTIVATE | _WS_EX_TOPMOST)
+        self._move_cursor = _user32.LoadCursorW(None, ctypes.c_void_p(_IDC_SIZEALL))
+        hwnd = _user32.CreateWindowExW(self._ex_style, self._class_name, "ED Shield Callout HUD", _WS_POPUP,
                                        self._x, self._y, self._w, self._h,
                                        None, None, hinst, None)
         if not hwnd:
@@ -3436,6 +3676,12 @@ class HudOverlay:
             raise OSError(f"UpdateLayeredWindow failed (error {ctypes.get_last_error()})")
 
     def _destroy_window(self) -> None:
+        if self._dragging:
+            self._dragging = False
+            try:
+                _user32.ReleaseCapture()
+            except Exception:
+                pass
         if self._hwnd:
             _user32.DestroyWindow(self._hwnd)
             self._hwnd = None
@@ -3514,6 +3760,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "display": {"status_line": True, "status_interval_s": 5.0},
     "hud": {
         "enabled": True,
+        "position": "anchor",
+        "x": 0,
+        "y": 0,
         "anchor": "bottom-left",
         "margin_x": 118,
         "margin_y": 300,
@@ -3557,6 +3806,9 @@ class AppConfig:
     status_line: bool
     status_interval_s: float
     hud_enabled: bool
+    hud_position: str
+    hud_x: int
+    hud_y: int
     hud_anchor: str
     hud_margin_x: int
     hud_margin_y: int
@@ -3695,6 +3947,10 @@ def validate_config(raw: dict[str, Any]) -> AppConfig:
     hud_anchor = _cfg_str(hud, "anchor").strip().lower()
     if hud_anchor not in ("bottom-left", "top-left", "bottom-right", "top-right"):
         raise ConfigError("'hud.anchor' must be one of: bottom-left, top-left, bottom-right, top-right")
+    hud_position = _cfg_str(hud, "position").strip().lower()
+    if hud_position not in ("anchor", "free"):
+        raise ConfigError("'hud.position' must be \"anchor\" (use hud.anchor + margins) "
+                          "or \"free\" (use hud.x / hud.y)")
 
     phrase = _cfg_str(raw, "phrase", allow_empty=False)
     try:
@@ -3749,6 +4005,9 @@ def validate_config(raw: dict[str, Any]) -> AppConfig:
         status_line=_cfg_bool(display, "status_line"),
         status_interval_s=_cfg_number(display, "status_interval_s", 0.5, 600.0),
         hud_enabled=_cfg_bool(hud, "enabled"),
+        hud_position=hud_position,
+        hud_x=_cfg_int(hud, "x", -20000, 20000),
+        hud_y=_cfg_int(hud, "y", -20000, 20000),
         hud_anchor=hud_anchor,
         hud_margin_x=_cfg_int(hud, "margin_x", 0, 20000),
         hud_margin_y=_cfg_int(hud, "margin_y", 0, 20000),
@@ -3810,7 +4069,8 @@ def load_config(args: argparse.Namespace) -> AppConfig:
     if getattr(args, "no_tts", False):
         if isinstance(raw.get("tts"), dict):
             raw["tts"]["enabled"] = False
-    if getattr(args, "hud", False) or getattr(args, "hud_preview", False):
+    if getattr(args, "hud", False) or getattr(args, "hud_preview", False) \
+            or getattr(args, "move_hud", False):
         if isinstance(raw.get("hud"), dict):
             raw["hud"]["enabled"] = True
     if getattr(args, "no_hud", False):
@@ -3921,6 +4181,89 @@ def save_voice_to_config(path: Path, voice: str, engine: str) -> Path:
     return path
 
 
+def _patch_hud_json(text: str, position: str, x: int, y: int) -> str | None:
+    """Minimal in-place JSON edit of hud.position / hud.x / hud.y (keeps the rest byte-identical).
+
+    Returns None when the hud block does not already have all three keys, so the
+    caller falls back to a full rewrite."""
+    m = re.search(r'("hud"\s*:\s*\{)(.*?)(\})', text, re.S)
+    if not m:
+        return None
+    head, body, tail = m.group(1), m.group(2), m.group(3)
+    for key in ("position", "x", "y"):
+        if not re.search(r'"%s"\s*:' % key, body):
+            return None
+    body = re.sub(r'("position"\s*:\s*)"(?:[^"\\]|\\.)*"',
+                  lambda mm: mm.group(1) + json.dumps(position), body, count=1)
+    body = re.sub(r'("x"\s*:\s*)-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?',
+                  lambda mm: mm.group(1) + str(int(x)), body, count=1)
+    body = re.sub(r'("y"\s*:\s*)-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?',
+                  lambda mm: mm.group(1) + str(int(y)), body, count=1)
+    return text[:m.start()] + head + body + tail + text[m.end():]
+
+
+def save_hud_position_to_config(path: Path, *, position: str, x: int = 0, y: int = 0) -> Path:
+    """Persist the HUD position (``hud.position`` = "free" + x/y, or "anchor") in a config file.
+
+    Existing files are edited in place when possible (formatting and unknown
+    keys survive); otherwise the JSON is rewritten. The merged result is always
+    validated before it replaces the file."""
+    if position not in ("anchor", "free"):
+        raise ConfigError("'hud.position' must be \"anchor\" or \"free\"")
+    for name, value in (("x", x), ("y", y)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+            raise ConfigError(f"'hud.{name}' must be an integer")
+    x, y = int(x), int(y)
+    path = Path(path)
+    created = False
+    if path.exists():
+        try:
+            original_text = path.read_text(encoding="utf-8")
+            data = json.loads(original_text)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"could not read {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ConfigError(f"{path}: top level must be a JSON object")
+    else:
+        original_text = ""
+        data = {}
+        created = True
+    hud = data.get("hud")
+    if not isinstance(hud, dict):
+        hud = {}
+    hud["position"] = position
+    hud["x"] = x
+    hud["y"] = y
+    data["hud"] = hud
+    merged = _deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), data)
+    validate_config(merged)  # raises ConfigError before the file is touched
+    new_text: str | None = None
+    if created:
+        data = merged  # a brand-new config.json spells out every default
+    else:
+        new_text = _patch_hud_json(original_text, position, x, y)
+        if new_text is not None:
+            try:
+                if json.loads(new_text) != data:
+                    new_text = None
+            except ValueError:
+                new_text = None
+    if new_text is None:
+        new_text = json.dumps(data, indent=2) + "\n"
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(new_text, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise ConfigError(f"could not write {path}: {exc}") from exc
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Live mode
 # ---------------------------------------------------------------------------
@@ -4005,9 +4348,19 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
             tts = None
     else:
         con.info("Speech disabled; announcements will be printed only.")
+    config_path = config_path_for_args(args)
+
+    def _hud_moved(x: int, y: int) -> None:
+        try:
+            save_hud_position_to_config(config_path, position="free", x=x, y=y)
+        except ConfigError as exc:
+            con.warn(f"Could not save HUD position: {exc}")
+            return
+        con.info(f"HUD position saved: x={x}, y={y} ({config_path.name}).")
+
     hud: HudOverlay | None = None
     if cfg.hud_enabled:
-        hud = HudOverlay(cfg, log_info=con.info, log_warn=con.warn)
+        hud = HudOverlay(cfg, log_info=con.info, log_warn=con.warn, on_moved=_hud_moved)
         if hud.start():
             con.info("HUD overlay ready.")
         else:
@@ -4019,7 +4372,9 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
     if want_tray and os.name == "nt":
         tray = TrayIcon(icon_path=SCRIPT_DIR / "ed_shield_callout.ico",
                         tooltip="ED Shield Callout - right-click for menu",
-                        has_log=bool(log_path), log_warn=con.warn)
+                        has_log=bool(log_path), has_hud=hud is not None,
+                        hud_moving=(lambda: hud.is_moving()) if hud is not None else None,
+                        log_warn=con.warn)
         if tray.start():
             tray.set_status("Starting...")
             con.info("Tray icon ready (right-click it to test the voice, open the voice picker, or quit).")
@@ -4087,6 +4442,28 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                                 con.info(f"Voice updated: engine={cfg.tts_engine}, voice={cfg.tts_voice}.")
                         else:
                             con.warn(f"Voice picker exited with code {rc}.")
+                elif action == "move":
+                    if hud is not None:
+                        was_moving = hud.is_moving()
+                        hud.toggle_move()
+                        if was_moving:
+                            con.info("HUD move mode off - the panel is click-through again.")
+                        else:
+                            con.info("HUD move mode on - drag the panel with the left mouse button, "
+                                     "right-click the panel to lock it.")
+                    else:
+                        con.warn("The HUD is disabled, so there is nothing to move.")
+                elif action == "reset_hud":
+                    if hud is not None:
+                        hud.reset_position()
+                        try:
+                            save_hud_position_to_config(config_path, position="anchor")
+                        except ConfigError as exc:
+                            con.warn(f"Could not save HUD position: {exc}")
+                        else:
+                            con.info("HUD position reset to the configured corner (hud.anchor).")
+                    else:
+                        con.warn("The HUD is disabled, so there is nothing to reset.")
                 elif action == "log" and log_path:
                     try:
                         os.startfile(log_path)  # type: ignore[attr-defined]
@@ -4373,6 +4750,54 @@ def run_hud_preview(cfg: AppConfig, args: argparse.Namespace) -> int:
         pass
     finally:
         hud.close()
+    return 0
+
+
+def run_move_hud(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Show the HUD panel in drag mode, save its position to config.json, then exit."""
+    _require_windows()
+    if not cfg.hud_enabled:
+        print("HUD is disabled in config; enable it or pass --hud.", file=sys.stderr)
+        return 2
+    if not _acquire_single_instance():
+        print("ED Shield Callout is already running. Right-click the tray shield icon and "
+              "choose 'Move HUD...' to move the live overlay (or quit it first).", file=sys.stderr)
+        return 2
+    config_path = config_path_for_args(args)
+    state = make_state(cfg)
+    move_cfg = replace(cfg, hud_hide_when_unfocused=False)
+
+    def on_moved(x: int, y: int) -> None:
+        try:
+            save_hud_position_to_config(config_path, position="free", x=x, y=y)
+        except ConfigError as exc:
+            print(f"Could not save HUD position: {exc}", file=sys.stderr)
+            return
+        print(f"HUD position saved: x={x}, y={y} -> {config_path}", flush=True)
+
+    hud = HudOverlay(move_cfg, log_info=print,
+                     log_warn=lambda m: print(m, file=sys.stderr), on_moved=on_moved)
+    try:
+        if not hud.start():
+            print("HUD overlay could not start.", file=sys.stderr)
+            return 2
+        state.baseline(1.0)
+        sample = ShieldSample(ratio=1.0, hull_ratio=0.86, shield_max_mj=7195.0,
+                              hull_max=1000.0, entity=1, slot_addr=2, timestamp=time.time())
+        hud.update(sample, state, None)
+        hud.begin_move()
+        print(f"{APP_NAME} HUD move - drag the panel with the left mouse button, right-click "
+              "the panel to lock it and exit (Ctrl+C also stops).", flush=True)
+        try:
+            while not hud.move_finished.wait(0.1):
+                if hud.error:
+                    print(f"HUD overlay stopped: {hud.error}", file=sys.stderr)
+                    break
+        except KeyboardInterrupt:
+            pass
+    finally:
+        hud.close()
+        _release_single_instance()
     return 0
 
 
@@ -5040,6 +5465,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-hud", action="store_true", help="disable the on-screen HUD overlay")
     parser.add_argument("--hud-preview", action="store_true",
                         help="show the HUD overlay with a demo sequence and exit (no game needed)")
+    parser.add_argument("--move-hud", action="store_true",
+                        help="show the HUD panel so you can drag it anywhere on screen; "
+                             "right-click the panel to save the position to config.json and exit")
     parser.add_argument("--tray", action="store_true",
                         help="show a system-tray icon with a menu while running live "
                              "(automatic when started without a console, e.g. pythonw.exe)")
@@ -5115,6 +5543,11 @@ def main(argv: list[str] | None = None) -> int:
             return run_simulate(cfg, args)
         if args.hud_preview:
             return run_hud_preview(cfg, args)
+        if args.move_hud:
+            rc = run_move_hud(cfg, args)
+            if rc != 0:
+                hold()  # launcher console stays open so a refusal can be read
+            return rc
         _require_windows()
         if not _acquire_single_instance():
             already = ("ED Shield Callout is already running.\n\n"
