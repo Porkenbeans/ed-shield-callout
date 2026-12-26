@@ -6,10 +6,19 @@ layer 4 is the real end-to-end check in game.
 ## 1. Unit tests (no game, no audio)
 
 ```powershell
-python -m unittest -v test_ed_shield_callout.py
+python -m unittest -v test_ed_shield_callout.py test_stability_1_5_5.py
 ```
 
-Expected: 100 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
+Expected: both files `OK` - 100 tests in `test_ed_shield_callout.py` plus the
+65 v1.5.5 stability/reliability regressions in `test_stability_1_5_5.py` (failed
+StatusManager reads, priority speech queue under a busy worker,
+simultaneous shields-offline + hull warning retention, rapid countdown
+replacement, single-sample rearm rejection, telemetry freshness/stale/recovery
+in a simulated live loop, non-blocking voice picker, direct VoicePickerProcess /
+SpeechEngineLoader tests, journal caching, HUD poll-rate label, toast priority
+and hull-highlight confirmation, config compatibility, clean shutdown).
+
+The 100 tests cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
 burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
 10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
@@ -203,9 +212,18 @@ python ed_shield_callout.py --voice emma --test-tts --config "$env:TEMP\esc_test
   run only and leaves `config.json` byte-identical.
 - Test the tray-driven picker last: right-click the tray icon, **Voice
   picker...**, pick a voice, press Enter, then Enter again to close the
-  spawned console. The live log should show `Opening the voice picker...`,
-  `Voice updated: engine=..., voice=...`, and `Speech switched: ...` - then
+  spawned console. The live log should show `Opening the voice picker...
+  (live monitoring continues while it is open)`, then `Preparing voice: ...`,
+  `Speech switched: ...` and `Voice updated: engine=..., voice=...` - then
   **Test voice** should speak in the new voice.
+- While the picker console is open, live monitoring must keep running: HUD
+  values/toasts and callouts (in the previous voice) keep updating, the tray
+  status keeps changing, and choosing **Voice picker...** again logs `The voice
+  picker is already open.` instead of opening a second one. Quitting from the
+  tray while the picker is open must close the picker console too.
+- If the new voice cannot start (e.g. temporarily rename the new engine's
+  model file), the log says `The new voice could not start (...); keeping the
+  previous speech engine.` and the old voice keeps speaking.
 
 No-console launcher (with the release build, or run `launcher\build_launcher.bat`
 first):
@@ -351,9 +369,10 @@ without shields). With hull at 100% and `hull armed: 75, 50, 25, 10, 5`:
 - one big hit from 80% straight to 40% announces only **"Hull 50 percent.
   Retreat recommended."** (lowest crossed).
 - **Repair to re-arm:** at 50% hull, repair past 52% (station repair, AFMU, or
-  respawn) - the red hull highlight clears and 50 re-arms. Take another hit
-  below 50% -> the retreat line speaks again. There are no "hull restored"
-  callouts on the way up.
+  respawn) - the red hull highlight clears and 50 re-arms after 2 consecutive
+  polls above 52%. Take another hit below 50% -> the retreat line speaks again.
+  A single 53% spike does not re-arm it. There are no "hull restored" callouts
+  on the way up.
 - **Silent hull baseline:** start the tool with hull already at ~60%. Status
   line shows `hull armed: 50, 25, 10, 5` and nothing is spoken for 75%. Later
   hull damage past 50% speaks normally, and repairing above 77% re-arms 75.
@@ -364,10 +383,41 @@ without shields). With hull at 100% and `hull armed: 75, 50, 25, 10, 5`:
 percent per second, you may hear a special phrase followed by only the latest
 number (e.g. "Warning, shields have dropped to 10 percent." then "Warning,
 shields have dropped to 5 percent." then "Shields offline..."). That is
-`tts.drop_stale` working: queued-but-unspoken
-stale percentages are skipped so the voice stays current; the console log
-shows every line that was triggered. Set `"drop_stale": false` to hear every
-single line in order instead.
+`tts.drop_stale` working: queued-but-unspoken stale percentages are skipped so
+the voice stays current, while critical shields-offline/hull alerts are never
+discarded by routine speech; the console log shows every line that was
+triggered. Set `"drop_stale": false` to hear every single line in order
+instead.
+
+**Test single-sample noise does not re-arm (v1.5.5):**
+- `--simulate "100,70,100*2" --no-tts` should NOT say "Shields fully restored."
+  (the single 70% sample never confirmed the 75% drop, so the 100% recovery is
+  not armed by it).
+- `--simulate "100,74*2,80,74*2" --no-tts` should say "Shields 75 percent"
+  once (the single 80% spike does not re-arm 75%).
+- `--simulate "100,74*2,80*2,74*2" --no-tts` should say it twice (two 80%
+  samples re-arm it).
+- `--simulate "100,49*2,24*2,9*2,0*2" --no-tts` should speak 50, 25, 10,
+  offline only (bursts still announce the lowest crossed level).
+- `--simulate "100,0*2,25*2,50*2,75*2,100*2" --no-tts` should speak offline,
+  then restored 25 / 50 / 75 / fully restored.
+- Same checks with `--simulate-hull` (`100,74*2,80,74*2` etc.) and the SAPI
+  engine if configured (`"engine": "sapi"`).
+
+**Test stale-telemetry handling (v1.5.5):** while locked onto your ship, cause
+a brief telemetry hiccup (alt-tab/load screen is easiest) and watch:
+- 1-2 missed polls: no HUD flicker, no false warnings, tray still shows the
+  live shield value.
+- Missing for about a second (`max(1 s, 3 / poll_hz)`): HUD switches to
+  `SEARCHING FOR SHIP`, tray status becomes `Waiting for fresh ship telemetry`,
+  and the log prints `Telemetry stale for ... (no valid readings); HUD and tray
+  switched to searching until data returns.` Old values are not shown as live
+  and never read as 0%.
+- When valid readings return: log prints `Telemetry recovered after ...;
+  live updates resumed.`, HUD/tray resume live values, and partial
+  confirmations from before the gap do not combine with samples after it.
+- If the HUD is visible, its top-right label mirrors `poll_hz` (e.g. set
+  `"poll_hz": 10` -> `LIVE · 10 Hz`).
 
 **Test silent baseline:** get your shields below 75% (e.g. ~60%) before
 starting the tool, then launch it. The status line should show `armed: 50, 25,

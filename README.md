@@ -92,7 +92,7 @@ The tray menu (shown whenever live mode runs without a console, or with
 |---|---|
 | `Shields 88.4% - live` | Disabled status line (shows what the tool is doing). |
 | **Test voice** | Speaks the first three callouts through the configured voice. |
-| **Voice picker...** | Opens the voice picker in its own console; saving a new voice switches live speech on the fly (no restart). |
+| **Voice picker...** | Opens the voice picker in its own console; saving a new voice switches live speech on the fly (no restart). Live monitoring, the HUD and existing speech keep running while the picker is open, and a failed switch keeps the previous working voice. |
 | **Move HUD...** | Makes the HUD panel draggable: drag it anywhere on screen (all monitors) with the left mouse button - the new spot is saved to `config.json` the moment you release. Right-click the panel (or the menu item, which now reads **Lock HUD position**) to lock it click-through again. |
 | **Reset HUD position** | Puts the panel back at `hud.anchor` + `hud.margin_x` / `hud.margin_y` and saves. |
 | **Open log file** | Opens `ed_shield_callout.log` / your `log_file` in Notepad. |
@@ -249,18 +249,29 @@ desktop shortcut fallback do the same thing from Python.
   recommended."). On regeneration, crossing several recovery thresholds at once
   announces only the highest.
 - **Hysteresis**: a warning threshold re-arms only after shields (or hull)
-  recover above `threshold + rearm_band` (default `2` points); a recovery
-  threshold re-arms only after shields fall below `threshold - rearm_band`.
-  Loitering around 75% or bouncing 75.2 <-> 74.6 does not repeat either callout.
+  recover above `threshold + rearm_band` (default `2` points), confirmed over
+  `confirm_samples` consecutive polls (so one noisy spike cannot re-arm a
+  warning); a recovery threshold re-arms only after shields fall below
+  `threshold - rearm_band`, confirmed the same way. Loitering around 75% or
+  bouncing 75.2 <-> 74.6 does not repeat either callout.
 - **Hull alerts are warning-only and independent**: there are no "hull
   restored" callouts; repairing hull above `threshold + rearm_band` silently
   re-arms the alert (so the 50% line speaks again if you take another hit down
   to 50% later). Shield hits never consume a hull alert and vice versa. Set
   `"hull_thresholds": []` to turn hull callouts off.
 - **Fast countdown pacing**: `tts.drop_stale` (default `true`) keeps the
-  speaker from falling behind - a newer announcement replaces one that is
-  queued but has not started yet (the console still prints every line). All
-  phrases are also pre-rendered into `tts/cache/` in the background after
+  speaker from falling behind. Each announcement carries a structured category
+  (shields offline, critical hull, shield warning, hull warning, recovery,
+  countdown, manual/test speech): a newer line replaces only older queued lines
+  it supersedes, never one that is already playing. Critical shields-offline and
+  critical hull alerts are never dropped by routine speech or by each other;
+  hull warnings never erase shield warnings (and vice versa); a newer countdown
+  replaces an older queued countdown; reaching 0% clears obsolete queued
+  shield warnings/countdowns/recoveries; recovery lines never suppress pending
+  critical warnings. Pending lines play highest-priority first, so the most
+  important warning survives a busy speaker. The console still prints every
+  line. Set `"drop_stale": false` to speak every queued line in FIFO order.
+  All phrases are also pre-rendered into `tts/cache/` in the background after
   launch, so once cached a callout starts playing immediately.
 - **Legacy shields-down callout**: `announce_down: true` still adds the old
   `down_phrase` at `<= down_epsilon` on top of threshold `0` (off by default;
@@ -411,7 +422,7 @@ accurate source is the player ship's `DefenceSystem` component inside
 | `tts.dir` | Folder holding `kokoro/`, `voices/`, `pylibs/`, `cache/` and the `*_worker.py` scripts; relative to the script unless absolute. |
 | `tts.rate` | `-10..10`; for Kokoro maps to speed `1.0 + 0.05*rate` (+2 = 1.10 faster, -2 = 0.90 slower); for Piper to length scale `1.0 - 0.05*rate`. |
 | `tts.volume` | `0..100` output volume multiplier. |
-| `tts.drop_stale` | `true` (default): a newer announcement replaces a queued one that has not started speaking yet, so fast countdowns stay current. `false`: speak every queued line in order. |
+| `tts.drop_stale` | `true` (default): priority-aware queue - a newer announcement replaces only older queued lines it supersedes (e.g. countdown replaces countdown, shields offline clears queued shield warnings/countdowns) while critical alerts are never discarded; remaining queued lines play highest-priority first. `false`: speak every queued line in FIFO order. |
 | `display.status_line`, `display.status_interval_s` | Periodic status line (shields, hull, shield MJ, ShieldsUp, fuel, armed warning thresholds, armed recovery thresholds). |
 | `hud.enabled` | Show the on-screen HUD overlay (default `true`; Windows only, Pillow is bundled). |
 | `hud.position` | `"anchor"` (default: place it with `hud.anchor` + margins) or `"free"` (place it at the exact `hud.x` / `hud.y` pixel saved by dragging). |
@@ -445,17 +456,32 @@ into the game, never takes focus and never intercepts clicks.
 - **Hull alerts:** a hull warning is spoken in the same voice and shown as a
   red toast labelled `HULL WARNING`. The triggered hull tick lights up and
   extends past the bar in red, the hull bar and percentage turn red, and stay
-  red until hull is repaired past `threshold + rearm_band` (so you can see at a
-  glance that hull is still in the danger band). Shield ticks are never lit by
-  a hull alert.
+  red until hull is repaired past `threshold + rearm_band` and the repair is
+  confirmed over `confirm_samples` polls (so a single noisy spike does not
+  clear the highlight; you can see at a glance that hull is still in the
+  danger band). Shield ticks are never lit by a hull alert.
 - **Toasts:** every spoken line also appears as a banner above the panel for
   `toast_seconds` - red for shield and hull warnings (`SHIELD WARNING` /
   `HULL WARNING`), cyan for recovery (`SHIELD RECOVERY`) - with a progress
-  strip. At 0% the panel turns red and a persistent `SHIELDS OFFLINE` banner
+  strip. When announcements overlap, the toast for the most important warning
+  stays up (shields offline > critical hull > shield warning > hull warning >
+  recovery > countdown), so a later routine line cannot hide a critical alert.
+  At 0% the panel turns red and a persistent `SHIELDS OFFLINE` banner
   stays up while shields are down (if threshold `0` is in `thresholds`, its
   toast plays first and the banner follows).
 - **Offline / no signal:** `OFFLINE` indicator and `0.0%` when shields are
-  down.
+  down. In live mode the top-right label shows the configured poll rate
+  (`LIVE · 20 Hz`, or e.g. `LIVE · 10 Hz` when `poll_hz` is 10).
+- **Stale telemetry:** if memory reads fail briefly (one or two polls), the
+  last reading stays up without flicker. If no valid shield/hull reading
+  arrives for about a second at the default 20 Hz (scaled for slower
+  `poll_hz`, minimum 1 s), the panel switches to the `SEARCHING FOR SHIP`
+  state and the tray status says `Waiting for fresh ship telemetry`; old
+  values are never shown as live and are never treated as 0%. In-progress
+  confirmation counters are cleared so samples from before the gap cannot
+  combine with samples after it. When valid readings return, live updates
+  resume automatically and the log reports the recovery; a ship change during
+  the gap is re-baselined silently.
 
 By default (`hud.hide_when_unfocused: true`) the overlay only shows while
 Elite Dangerous is the foreground window and hides as soon as you alt-tab or
@@ -541,9 +567,10 @@ tts/
   Deleting `tts/cache/` is safe - it rebuilds itself.
 - **Fast countdowns**: warnings from 10% down to 0% can fire several times per
   second during a burst. `tts.drop_stale` (default `true`) keeps the speaker
-  current: if a new line arrives while an older one is still waiting to be
-  spoken, the older queued line is dropped (the console still prints it, and
-  the line already playing is never cut off).
+  current with a priority-aware queue (see **How the callouts behave**): obsolete
+  queued countdowns are replaced, critical shields-offline and critical hull
+  alerts are never dropped by routine speech, the line already playing is never
+  cut off, and the console still prints every triggered line.
 - **Rate**: `tts.rate` maps to Kokoro's `speed` (`1.0 + 0.05*rate`, clamped to
   `0.6..1.6`).
 
@@ -584,7 +611,13 @@ only `tts.voice` and `tts.engine` into `config.json` (every other key and the
 rest of the file's formatting are preserved; a missing config is created from
 the defaults). If you opened the picker from the tray icon, live speech
 switches to the new voice as soon as you save - no restart, and the callout
-cache pre-renders for the new voice in the background. Kokoro voices are
+cache pre-renders for the new voice in the background. The picker runs in its
+own console without blocking the live loop: shield/hull monitoring, HUD
+updates, announcements through the current voice and tray actions all keep
+working while it is open. A second picker is refused while one is open; after
+it closes with a saved change, the replacement engine is initialized in the
+background and swapped in only once ready (if it fails, the previous working
+voice stays active). Quitting terminates an open picker. Kokoro voices are
 auditioned in one resident worker (hot-swapped voice style), so browsing is
 fast after the first model load. Audition files go to a temporary subfolder of
 `tts/cache/` that is deleted on exit.
@@ -679,6 +712,13 @@ for the system default. It is not used by default.
   the threshold was already crossed before locking / after a ship change. The
   status line shows `armed: ...` so you can see which thresholds will speak
   next. Use `--simulate` to verify the state machine independently of the game.
+- **HUD flickers to `SEARCHING FOR SHIP` and back / tray says "Waiting for
+  fresh ship telemetry"**: memory reads were missing for about a second
+  (`max(1 s, 3 / poll_hz)`), for example while loading a screen, in the main
+  menu or during a temporary read failure. This is deliberate - stale values
+  are no longer shown as live. The log reports `Telemetry recovered...` as
+  soon as valid readings return; a couple of missed polls do not cause any
+  flicker. Also check the status line / `--verbose` log for lock messages.
 - **Announcement is cut off when you exit**: `Ctrl+C` / tray **Quit** drains
   the speech queue for up to 8 seconds on shutdown.
 - **Nothing seems to happen after double-clicking `ED-Shield-Callout.exe`**:
@@ -704,12 +744,25 @@ for the system default. It is not used by default.
 ## Tests (no game required)
 
 ```powershell
-python -m unittest -v test_ed_shield_callout.py
+python -m unittest -v test_ed_shield_callout.py test_stability_1_5_5.py
 python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --no-tts
 ```
 
-The 100 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
+`test_stability_1_5_5.py` is the v1.5.5 stability/reliability regression suite
+(65 tests): failed StatusManager reads (MemoryReadError) without a crash and
+with cache reacquisition, priority-aware speech queue with a busy worker
+(simultaneous shields-offline + hull warning, rapid 10..1,0 countdown, hull
+100->4, recovery during pending critical hull warnings), single-sample rearm
+rejection for shields/hull/recovery/shields-down, telemetry freshness
+(1-2 missed polls tolerated, 30 s gap -> HUD/tray leave live, auto recovery,
+ship change re-baseline), non-blocking voice picker with a 30 s simulated
+session while monitoring/HUD/announcements/tray keep running, direct
+VoicePickerProcess / SpeechEngineLoader tests, journal caching
+(append/rotation/truncation/replacement), HUD poll-rate label, toast priority,
+config backwards compatibility and clean shutdown.
+
+The 100 unit tests in `test_ed_shield_callout.py` cover the Cobra XOR-float decoder, fuel/defence/status
 parsers, the threshold state machine (baseline, confirmation, burst crossing,
 hysteresis, shields-down, per-threshold warning phrases, the 10%..0% countdown
 and the 25%/50%/75%/100% recovery callouts with their own hysteresis, plus

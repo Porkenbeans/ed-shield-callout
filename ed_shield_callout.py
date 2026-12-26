@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.5"
 APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
 APP_LICENSE = "GPL-3.0-or-later"
 APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
@@ -236,6 +236,93 @@ class ShieldSample:
     entity: int
     slot_addr: int
     timestamp: float
+
+
+# Structured announcement categories (carried as metadata; never guessed from text).
+ANNOUNCE_CRITICAL_HULL = "critical_hull"
+ANNOUNCE_CRITICAL_OFFLINE = "critical_shield_offline"
+ANNOUNCE_SHIELD_WARNING = "shield_warning"
+ANNOUNCE_HULL_WARNING = "hull_warning"
+ANNOUNCE_SHIELD_RECOVERY = "shield_recovery"
+ANNOUNCE_SHIELD_COUNTDOWN = "shield_countdown"
+ANNOUNCE_MANUAL = "manual"
+
+ANNOUNCE_PRIORITY: dict[str, int] = {
+    ANNOUNCE_CRITICAL_OFFLINE: 100,
+    ANNOUNCE_CRITICAL_HULL: 95,
+    ANNOUNCE_SHIELD_WARNING: 80,
+    ANNOUNCE_HULL_WARNING: 70,
+    ANNOUNCE_SHIELD_RECOVERY: 50,
+    ANNOUNCE_SHIELD_COUNTDOWN: 40,
+    ANNOUNCE_MANUAL: 30,
+}
+
+# When drop_stale is on, an incoming announcement replaces only older queued
+# announcements in these categories. Critical categories never appear in a
+# routine category's set, so routine speech can never discard a critical alert.
+_ANNOUNCE_SUPERSEDES: dict[str, frozenset[str]] = {
+    ANNOUNCE_CRITICAL_HULL: frozenset({ANNOUNCE_HULL_WARNING, ANNOUNCE_CRITICAL_HULL}),
+    ANNOUNCE_CRITICAL_OFFLINE: frozenset({
+        ANNOUNCE_CRITICAL_OFFLINE, ANNOUNCE_SHIELD_WARNING, ANNOUNCE_SHIELD_COUNTDOWN,
+        ANNOUNCE_SHIELD_RECOVERY,
+    }),
+    ANNOUNCE_SHIELD_WARNING: frozenset({
+        ANNOUNCE_SHIELD_WARNING, ANNOUNCE_SHIELD_COUNTDOWN, ANNOUNCE_SHIELD_RECOVERY,
+    }),
+    ANNOUNCE_HULL_WARNING: frozenset({ANNOUNCE_HULL_WARNING}),
+    ANNOUNCE_SHIELD_RECOVERY: frozenset({ANNOUNCE_SHIELD_RECOVERY, ANNOUNCE_SHIELD_COUNTDOWN}),
+    ANNOUNCE_SHIELD_COUNTDOWN: frozenset({
+        ANNOUNCE_SHIELD_COUNTDOWN, ANNOUNCE_SHIELD_WARNING, ANNOUNCE_SHIELD_RECOVERY,
+    }),
+    ANNOUNCE_MANUAL: frozenset({ANNOUNCE_MANUAL}),
+}
+
+
+@dataclass(frozen=True)
+class Announcement:
+    text: str
+    category: str = ANNOUNCE_MANUAL
+
+
+@dataclass(frozen=True)
+class _PendingSpeech:
+    text: str
+    category: str
+    priority: int
+    seq: int
+
+
+MAX_PENDING_SPEECH = 24
+
+
+def _queue_announcement(pending: list[_PendingSpeech], text: str, category: str, *,
+                        drop_stale: bool, seq: int,
+                        max_pending: int = MAX_PENDING_SPEECH) -> None:
+    """Insert an announcement into ``pending`` (caller holds the engine lock).
+
+    With ``drop_stale`` the queue keeps the most relevant pending lines:
+    newer lines replace older lines in the categories they supersede, critical
+    alerts survive routine speech, and remaining lines play highest-priority
+    first (arrival order breaks ties). Without ``drop_stale`` it is strict FIFO.
+    """
+    cat = category if category in ANNOUNCE_PRIORITY else ANNOUNCE_MANUAL
+    item = _PendingSpeech(text, cat, ANNOUNCE_PRIORITY[cat], seq)
+    if not drop_stale:
+        while len(pending) >= max_pending:
+            pending.pop(0)
+        pending.append(item)
+        return
+    superseded = _ANNOUNCE_SUPERSEDES.get(cat, frozenset({ANNOUNCE_MANUAL}))
+    pending[:] = [p for p in pending if p.category not in superseded]
+    pending.append(item)
+    pending.sort(key=lambda p: (-p.priority, p.seq))
+    floor = ANNOUNCE_PRIORITY[ANNOUNCE_CRITICAL_HULL]
+    while len(pending) > max_pending:
+        victim = next((i for i in range(len(pending) - 1, -1, -1)
+                       if pending[i].priority < floor), None)
+        if victim is None:
+            break
+        pending.pop(victim)
 
 
 def parse_fuel(buf: bytes) -> FuelView | None:
@@ -662,16 +749,20 @@ class ShieldMemoryReader:
         spec = self.profile.status
         expected_vt = mb + spec.vtable_rva
         if self._status_slot is not None:
+            raw: bytes | None
             try:
                 raw = self.reader.read(self._status_slot, STATUS_READ_SIZE)
             except MemoryReadError:
                 raw = None
-            if len(raw) == STATUS_READ_SIZE and _u64(raw, 0) == expected_vt:
+            if raw is not None and len(raw) == STATUS_READ_SIZE and _u64(raw, 0) == expected_vt:
                 st = parse_status(raw)
                 if st is not None:
                     self.live_status = st
                     return st
+            # The cached StatusManager slot vanished, moved or failed validation:
+            # drop the cached reference so the slab rescan below can reacquire it.
             self._status_slot = None
+            self.live_status = None
         slab = self._slab_base(spec)
         if slab is None:
             return None
@@ -1009,12 +1100,16 @@ class ThresholdState:
         }
         self.armed: dict[float, bool] = {}
         self.pending: dict[float, int] = {}
+        self.rearm_pending: dict[float, int] = {}
         self.rec_armed: dict[float, bool] = {}
         self.rec_pending: dict[float, int] = {}
+        self.rec_rearm_pending: dict[float, int] = {}
         self.armed_down = False
         self.pending_down = 0
+        self.rearm_down_pending = 0
         self.hull_armed: dict[float, bool] = {}
         self.hull_pending: dict[float, int] = {}
+        self.hull_rearm_pending: dict[float, int] = {}
         self.hull_baselined = False
         self.baselined = False
         self.reset()
@@ -1022,14 +1117,32 @@ class ThresholdState:
     def reset(self) -> None:
         self.armed = {t: False for t in self.thresholds}
         self.pending = {t: 0 for t in self.thresholds}
+        self.rearm_pending = {t: 0 for t in self.thresholds}
         self.rec_armed = {r: False for r in self.recovery_thresholds}
         self.rec_pending = {r: 0 for r in self.recovery_thresholds}
+        self.rec_rearm_pending = {r: 0 for r in self.recovery_thresholds}
         self.armed_down = False
         self.pending_down = 0
+        self.rearm_down_pending = 0
         self.hull_armed = {t: False for t in self.hull_thresholds}
         self.hull_pending = {t: 0 for t in self.hull_thresholds}
+        self.hull_rearm_pending = {t: 0 for t in self.hull_thresholds}
         self.hull_baselined = False
         self.baselined = False
+
+    def clear_pending(self) -> None:
+        """Drop in-progress confirmations without changing armed/baseline state.
+
+        Used when telemetry goes stale so samples from before a long gap cannot
+        combine with samples after it to confirm a warning."""
+        self.pending = {t: 0 for t in self.thresholds}
+        self.rearm_pending = {t: 0 for t in self.thresholds}
+        self.rec_pending = {r: 0 for r in self.recovery_thresholds}
+        self.rec_rearm_pending = {r: 0 for r in self.recovery_thresholds}
+        self.pending_down = 0
+        self.rearm_down_pending = 0
+        self.hull_pending = {t: 0 for t in self.hull_thresholds}
+        self.hull_rearm_pending = {t: 0 for t in self.hull_thresholds}
 
     # -- phrase lookup --------------------------------------------------------
     def phrase_for(self, threshold: float) -> str:
@@ -1083,11 +1196,14 @@ class ThresholdState:
         for t in self.thresholds:
             self.armed[t] = pct > t
             self.pending[t] = 0
+            self.rearm_pending[t] = 0
         for r in self.recovery_thresholds:
             self.rec_armed[r] = pct < r - self.rearm_band
             self.rec_pending[r] = 0
+            self.rec_rearm_pending[r] = 0
         self.armed_down = pct > self.down_epsilon
         self.pending_down = 0
+        self.rearm_down_pending = 0
         self.baseline_hull(hull_ratio)
         self.baselined = True
 
@@ -1096,12 +1212,14 @@ class ThresholdState:
         if hull_ratio is None:
             self.hull_armed = {t: False for t in self.hull_thresholds}
             self.hull_pending = {t: 0 for t in self.hull_thresholds}
+            self.hull_rearm_pending = {t: 0 for t in self.hull_thresholds}
             self.hull_baselined = False
             return
         hpct = max(0.0, min(100.0, hull_ratio * 100.0))
         for t in self.hull_thresholds:
             self.hull_armed[t] = hpct > t
             self.hull_pending[t] = 0
+            self.hull_rearm_pending[t] = 0
         self.hull_baselined = True
 
     def armed_list(self) -> list[float]:
@@ -1128,8 +1246,26 @@ class ThresholdState:
             return pct >= 100.0 - RECOVERY_TOP_EPSILON
         return pct >= r
 
+    def _shield_category(self, threshold: float) -> str:
+        """Classify a shield threshold using configured metadata (never phrase text)."""
+        if threshold <= 0.005:
+            return ANNOUNCE_CRITICAL_OFFLINE
+        if round(float(threshold), 2) in self.phrases:
+            return ANNOUNCE_SHIELD_WARNING
+        if threshold <= 10.0:
+            return ANNOUNCE_SHIELD_COUNTDOWN
+        return ANNOUNCE_SHIELD_WARNING
+
+    @staticmethod
+    def _hull_category(threshold: float) -> str:
+        return ANNOUNCE_CRITICAL_HULL if threshold <= 50.0 else ANNOUNCE_HULL_WARNING
+
     def update(self, ratio: float) -> list[str]:
         """Feed one shield ratio (0..1). Returns announcement phrases to speak."""
+        return [a.text for a in self.update_announcements(ratio)]
+
+    def update_announcements(self, ratio: float) -> list[Announcement]:
+        """Like :meth:`update`, but each phrase carries its structured category."""
         if not self.baselined:
             self.baseline(ratio)
             return []
@@ -1137,9 +1273,18 @@ class ThresholdState:
         crossed: list[float] = []
         for t in self.thresholds:
             if pct > t + self.rearm_band:
-                self.armed[t] = True
                 self.pending[t] = 0
+                if self.armed[t]:
+                    self.rearm_pending[t] = 0
+                else:
+                    # Re-arming needs the same consecutive-sample confirmation as
+                    # crossing down, so one noisy spike cannot re-arm a warning.
+                    self.rearm_pending[t] += 1
+                    if self.rearm_pending[t] >= self.confirm_samples:
+                        self.armed[t] = True
+                        self.rearm_pending[t] = 0
             elif self.armed[t] and pct <= t:
+                self.rearm_pending[t] = 0
                 self.pending[t] += 1
                 if self.pending[t] >= self.confirm_samples:
                     crossed.append(t)
@@ -1147,17 +1292,25 @@ class ThresholdState:
                     self.pending[t] = 0
             else:
                 self.pending[t] = 0
-        spoken: list[str] = []
+                self.rearm_pending[t] = 0
+        spoken: list[Announcement] = []
         if crossed:
             lowest = min(crossed)
-            spoken.append(self.phrase_for(lowest))
+            spoken.append(Announcement(self.phrase_for(lowest), self._shield_category(lowest)))
 
         rec_crossed: list[float] = []
         for r in self.recovery_thresholds:
             if pct < r - self.rearm_band:
-                self.rec_armed[r] = True
                 self.rec_pending[r] = 0
+                if self.rec_armed[r]:
+                    self.rec_rearm_pending[r] = 0
+                else:
+                    self.rec_rearm_pending[r] += 1
+                    if self.rec_rearm_pending[r] >= self.confirm_samples:
+                        self.rec_armed[r] = True
+                        self.rec_rearm_pending[r] = 0
             elif self.rec_armed[r] and self._recovery_reached(pct, r):
+                self.rec_rearm_pending[r] = 0
                 self.rec_pending[r] += 1
                 if self.rec_pending[r] >= self.confirm_samples:
                     rec_crossed.append(r)
@@ -1165,16 +1318,18 @@ class ThresholdState:
                     self.rec_pending[r] = 0
             else:
                 self.rec_pending[r] = 0
+                self.rec_rearm_pending[r] = 0
         if rec_crossed:
             highest = max(rec_crossed)
-            spoken.append(self.recovery_phrase_for(highest))
+            spoken.append(Announcement(self.recovery_phrase_for(highest), ANNOUNCE_SHIELD_RECOVERY))
 
         if self.announce_down:
             if pct <= self.down_epsilon:
+                self.rearm_down_pending = 0
                 if self.armed_down:
                     self.pending_down += 1
                     if self.pending_down >= self.confirm_samples:
-                        spoken.append(self.down_phrase)
+                        spoken.append(Announcement(self.down_phrase, ANNOUNCE_CRITICAL_OFFLINE))
                         self.armed_down = False
                         self.pending_down = 0
                 else:
@@ -1182,7 +1337,15 @@ class ThresholdState:
             else:
                 self.pending_down = 0
                 if pct > self.down_epsilon + max(self.rearm_band, 1.0):
-                    self.armed_down = True
+                    if self.armed_down:
+                        self.rearm_down_pending = 0
+                    else:
+                        self.rearm_down_pending += 1
+                        if self.rearm_down_pending >= self.confirm_samples:
+                            self.armed_down = True
+                            self.rearm_down_pending = 0
+                else:
+                    self.rearm_down_pending = 0
         return spoken
 
     def update_hull(self, ratio: float | None) -> list[str]:
@@ -1190,6 +1353,10 @@ class ThresholdState:
 
         ``None`` (hull unreadable on this poll) is ignored. The first valid
         hull value seen while un-baselined only sets the baseline silently."""
+        return [a.text for a in self.update_hull_announcements(ratio)]
+
+    def update_hull_announcements(self, ratio: float | None) -> list[Announcement]:
+        """Like :meth:`update_hull`, but each phrase carries its structured category."""
         if not self.hull_thresholds or ratio is None:
             return []
         if not self.hull_baselined:
@@ -1199,9 +1366,16 @@ class ThresholdState:
         crossed: list[float] = []
         for t in self.hull_thresholds:
             if pct > t + self.rearm_band:
-                self.hull_armed[t] = True
                 self.hull_pending[t] = 0
+                if self.hull_armed[t]:
+                    self.hull_rearm_pending[t] = 0
+                else:
+                    self.hull_rearm_pending[t] += 1
+                    if self.hull_rearm_pending[t] >= self.confirm_samples:
+                        self.hull_armed[t] = True
+                        self.hull_rearm_pending[t] = 0
             elif self.hull_armed[t] and pct <= t:
+                self.hull_rearm_pending[t] = 0
                 self.hull_pending[t] += 1
                 if self.hull_pending[t] >= self.confirm_samples:
                     crossed.append(t)
@@ -1209,9 +1383,11 @@ class ThresholdState:
                     self.hull_pending[t] = 0
             else:
                 self.hull_pending[t] = 0
+                self.hull_rearm_pending[t] = 0
         if not crossed:
             return []
-        return [self.hull_phrase_for(min(crossed))]
+        lowest = min(crossed)
+        return [Announcement(self.hull_phrase_for(lowest), self._hull_category(lowest))]
 
 
 # ---------------------------------------------------------------------------
@@ -1372,17 +1548,21 @@ class SapiTts:
     """Speaks text through Windows SAPI (System.Speech) using a long-lived worker."""
 
     def __init__(self, voice: str = "", rate: int = 0, volume: int = 100, *,
-                 log: Any = None):
+                 log: Any = None, drop_stale: bool = True):
         self.voice = str(voice or "")
         self.rate = _clamp_int(rate, -10, 10, 0)
         self.volume = _clamp_int(volume, 0, 100, 100)
+        self.drop_stale = bool(drop_stale)
         self._log = log or (lambda _msg: None)
         self._io_lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
         self._reader_thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._done = threading.Event()
-        self._queue: "queue.Queue[str | None]" = queue.Queue()
+        self._cv = threading.Condition()
+        self._pending: list[_PendingSpeech] = []
+        self._announce_seq = 0
+        self._busy = False
         self._worker: threading.Thread | None = None
         self._closed = False
         self._fallback_warned = False
@@ -1528,50 +1708,68 @@ class SapiTts:
 
     def _run_worker(self) -> None:
         while True:
-            text = self._queue.get()
+            with self._cv:
+                while not self._closed and not self._pending:
+                    self._cv.wait(timeout=0.25)
+                if not self._pending:
+                    if self._closed:
+                        return
+                    continue
+                item = self._pending.pop(0)
+                self._busy = True
             try:
-                if text is None:
-                    return
-                if not self._speak_sync(text):
+                if not self._speak_sync(item.text):
                     if not self._fallback_warned:
                         self._fallback_warned = True
                         self._log("TTS worker unavailable; falling back to one-shot speech")
-                    self._speak_oneshot(text)
+                    self._speak_oneshot(item.text)
             finally:
-                self._queue.task_done()
+                with self._cv:
+                    self._busy = False
+                    self._cv.notify_all()
 
-    def speak(self, text: str) -> None:
-        """Queue an announcement for asynchronous speech (never blocks caller)."""
-        if self._closed:
+    def speak(self, text: str, category: str = ANNOUNCE_MANUAL) -> None:
+        """Queue an announcement for asynchronous speech (never blocks caller).
+
+        Uses the same structured priority queue as the neural engines."""
+        clean = " ".join(str(text).split())
+        if not clean:
             return
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(target=self._run_worker, name="tts-worker", daemon=True)
-            self._worker.start()
-        while self._queue.qsize() >= 24:
-            try:
-                self._queue.get_nowait()
-                self._queue.task_done()
-            except queue.Empty:
-                break
-        self._queue.put(text)
+        with self._cv:
+            if self._closed:
+                return
+            self._announce_seq += 1
+            _queue_announcement(self._pending, clean, category,
+                                drop_stale=self.drop_stale, seq=self._announce_seq)
+            self._cv.notify_all()
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._run_worker, name="tts-worker",
+                                                daemon=True)
+                self._worker.start()
 
     def wait_drained(self, timeout: float = 15.0) -> bool:
         end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            if self._queue.unfinished_tasks == 0:
-                return True
-            time.sleep(0.02)
-        return self._queue.unfinished_tasks == 0
+        with self._cv:
+            while self._pending or self._busy:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cv.wait(timeout=remaining)
+            return True
 
     def close(self, drain: bool = True, timeout: float = 15.0) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._worker is not None and self._worker.is_alive():
-            if drain:
-                self.wait_drained(timeout=timeout)
-            self._queue.put(None)
-            self._worker.join(timeout=2.0)
+        with self._cv:
+            if self._closed:
+                return
+            self._closed = True
+            if not drain:
+                self._pending.clear()
+            self._cv.notify_all()
+            worker = self._worker
+        if drain and worker is not None and worker.is_alive():
+            self.wait_drained(timeout=timeout)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
         with self._io_lock:
             self._kill_locked()
 
@@ -1790,7 +1988,8 @@ class PiperTts:
         self._startup_error: str | None = None
         self._last_noise = ""
         self._cv = threading.Condition()
-        self._pending: list[str] = []
+        self._pending: list[_PendingSpeech] = []
+        self._announce_seq = 0
         self._prerender: list[str] = []
         self._busy = False
         self._busy_is_speak = False
@@ -2116,7 +2315,8 @@ class PiperTts:
                 while not self._closed and not self._pending and not self._prerender:
                     self._cv.wait(timeout=0.25)
                 if self._pending:
-                    text = self._pending.pop(0)
+                    item = self._pending.pop(0)
+                    text = item.text
                     is_speak = True
                 elif self._prerender:
                     text = self._prerender.pop(0)
@@ -2138,13 +2338,15 @@ class PiperTts:
                     self._busy_is_speak = False
                     self._cv.notify_all()
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, category: str = ANNOUNCE_MANUAL) -> None:
         """Queue an announcement (never blocks the caller).
 
-        With ``drop_stale`` enabled (the default), a newer announcement replaces
-        any queued one that has not started playing yet, so a fast countdown
-        does not fall seconds behind the real shield level. Every announcement
-        is still printed to the console by the caller.
+        ``category`` is structured metadata from the state machine (see
+        ``ANNOUNCE_*``). With ``drop_stale`` enabled (the default), stale
+        routine announcements in the categories the new one supersedes are
+        replaced, while critical alerts are never discarded by routine speech;
+        the remaining queue plays highest-priority first. Every announcement is
+        still printed to the console by the caller.
         """
         clean = " ".join(str(text).split())
         if not clean:
@@ -2152,12 +2354,9 @@ class PiperTts:
         with self._cv:
             if self._closed:
                 return
-            if self.drop_stale:
-                self._pending = [clean]
-            else:
-                while len(self._pending) >= 24:
-                    self._pending.pop(0)
-                self._pending.append(clean)
+            self._announce_seq += 1
+            _queue_announcement(self._pending, clean, category,
+                                drop_stale=self.drop_stale, seq=self._announce_seq)
             self._cv.notify_all()
         self._ensure_worker()
 
@@ -2289,13 +2488,14 @@ def make_tts(cfg: "AppConfig", log: Any = None, *, voice: str | None = None,
 
     ``voice`` / ``cache_dir`` / ``drop_stale`` override the config for this instance
     (used by the voice picker and --voice)."""
+    stale = cfg.tts_drop_stale if drop_stale is None else drop_stale
     if cfg.tts_engine == "sapi":
         return SapiTts(voice=cfg.tts_voice if voice is None else voice,
-                       rate=cfg.tts_rate, volume=cfg.tts_volume, log=log)
+                       rate=cfg.tts_rate, volume=cfg.tts_volume, log=log,
+                       drop_stale=stale)
     tts_dir = tts_dir_for_config(cfg)
     chosen = (cfg.tts_voice if voice is None else voice).strip()
     cache_path = Path(cache_dir) if cache_dir is not None else tts_dir / "cache"
-    stale = cfg.tts_drop_stale if drop_stale is None else drop_stale
     if cfg.tts_engine == "kokoro":
         return KokoroTts(
             model_path=tts_dir / KOKORO_DIRNAME / KOKORO_MODEL_NAME,
@@ -2375,6 +2575,13 @@ def default_journal_dir() -> Path:
 class StatusWatcher:
     """Reads the official Status.json and tails the newest Journal log (read-only)."""
 
+    # Bounded safety-net rescan. Directory mtime triggers an immediate rescan
+    # where the filesystem updates it promptly, but Windows NTFS updates
+    # directory timestamps lazily, so this interval is what catches a new
+    # Journal.*.log after the game rotates journals. Appends still only stat
+    # the cached file.
+    JOURNAL_RESCAN_INTERVAL_S = 0.5
+
     def __init__(self, journal_dir: Path | None = None):
         self.journal_dir = Path(journal_dir) if journal_dir else default_journal_dir()
         self._status_mtime_ns: int | None = None
@@ -2385,6 +2592,13 @@ class StatusWatcher:
         self._journal_offset: int = 0
         self._journal_partial: bytes = b""
         self._journal_initialized = False
+        self._journal_dir_mtime_ns: int | None = None
+        self._journal_next_scan = 0.0
+        self._journal_file_id: tuple[int, int] | None = None
+
+    @staticmethod
+    def _file_id(st: os.stat_result) -> tuple[int, int]:
+        return int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0))
 
     def read_status(self) -> dict[str, Any] | None:
         """Re-read Status.json only when its mtime changed. Returns last known dict."""
@@ -2432,21 +2646,82 @@ class StatusWatcher:
 
     def _latest_journal(self) -> Path | None:
         try:
-            candidates = sorted(self.journal_dir.glob("Journal.*.log"),
-                                key=lambda p: p.stat().st_mtime_ns)
+            entries = list(self.journal_dir.glob("Journal.*.log"))
         except OSError:
             return None
-        return candidates[-1] if candidates else None
+        best: Path | None = None
+        best_key: tuple[int, str] | None = None
+        for p in entries:
+            try:
+                mtime = p.stat().st_mtime_ns
+            except OSError:
+                continue  # rotated away between glob and stat
+            # Elite journal names embed the session timestamp, so the file name
+            # breaks ties when two files share an mtime (coarse filesystem
+            # timestamps or journals created within the same clock tick).
+            key = (mtime, p.name)
+            if best_key is None or key > best_key:
+                best, best_key = p, key
+        return best
+
+    def _dir_mtime_ns(self) -> int | None:
+        try:
+            return self.journal_dir.stat().st_mtime_ns
+        except OSError:
+            return None
 
     def poll_journal(self) -> list[dict[str, Any]]:
-        """Return journal events appended since the last call (first call starts at EOF)."""
-        latest = self._latest_journal()
-        if latest is None:
+        """Return journal events appended since the last call (first call starts at EOF).
+
+        The active journal file is cached: appends are read on every call with
+        one stat, and the directory is only rescanned when its mtime changes
+        (file created/rotated), the cached file disappears, or the bounded
+        safety-net interval elapses. Deletion, truncation and replacement are
+        handled too."""
+        now = time.monotonic()
+        latest = self._journal_path
+        size: int | None = None
+        if latest is not None:
+            try:
+                st = latest.stat()
+            except OSError:
+                latest = None
+                size = None
+            else:
+                size = st.st_size
+                file_id = self._file_id(st)
+                if self._journal_file_id is not None and file_id != self._journal_file_id:
+                    # Same filename now points at a different file (replaced):
+                    # restart from the beginning instead of trusting the old offset.
+                    self._journal_offset = 0
+                    self._journal_partial = b""
+                self._journal_file_id = file_id
+        dir_mtime = self._dir_mtime_ns()
+        if (latest is None or dir_mtime != self._journal_dir_mtime_ns
+                or now >= self._journal_next_scan):
+            self._journal_dir_mtime_ns = dir_mtime
+            self._journal_next_scan = now + self.JOURNAL_RESCAN_INTERVAL_S
+            scanned = self._latest_journal()
+            if scanned is None:
+                return []
+            if scanned != self._journal_path:
+                self._journal_path = scanned
+                self._journal_partial = b""
+                self._journal_offset = 0
+                self._journal_file_id = None
+                size = None
+            latest = scanned
+            if latest is None:
+                return []
+        if latest is None or self._journal_path is None:
             return []
-        try:
-            size = latest.stat().st_size
-        except OSError:
-            return []
+        if size is None:
+            try:
+                st = latest.stat()
+            except OSError:
+                return []
+            size = st.st_size
+            self._journal_file_id = self._file_id(st)
         if not self._journal_initialized:
             self._journal_path = latest
             self._journal_offset = size
@@ -2627,10 +2902,20 @@ class HudSnapshot:
     toast_kind: str = ""             # "warning" | "recovery" | "hull"
     toast_started: float = 0.0
     toast_until: float = 0.0
+    toast_priority: int = 0
     hot_threshold: float | None = None
     ticks: tuple[float, ...] = ()
     hull_thresholds: tuple[float, ...] = ()
     hull_hot: float | None = None
+    poll_hz: float = 20.0
+
+
+def format_poll_hz(hz: float) -> str:
+    """Compact poll-rate text for the HUD status label (20 -> "20", 12.5 -> "12.5")."""
+    value = float(hz)
+    if abs(value - round(value)) < 0.05:
+        return f"{value:.0f}"
+    return f"{value:.1f}"
 
 
 def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds: float,
@@ -2726,7 +3011,7 @@ def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds:
         status_text = "OFFLINE"
     else:
         dot_col = (*accent, 255)
-        status_text = "LIVE · 20 Hz"
+        status_text = f"LIVE · {format_poll_hz(snap.poll_hz)} Hz"
     f_status = _hud_font("regular", 10)
     sw = _tracked_width(draw, status_text, f_status, 2.0)
     sx = HUD_W - 22 - sw
@@ -3393,7 +3678,8 @@ class HudOverlay:
         ticks = tuple(t for t in cfg.thresholds if t >= 10.0)
         if not ticks:
             ticks = tuple(cfg.thresholds[:4])
-        self._state = HudSnapshot(ticks=ticks, hull_thresholds=tuple(cfg.hull_thresholds))
+        self._state = HudSnapshot(ticks=ticks, hull_thresholds=tuple(cfg.hull_thresholds),
+                                  poll_hz=cfg.poll_hz)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -3458,7 +3744,12 @@ class HudOverlay:
             s.hull_thresholds = state.hull_thresholds
             if (s.hull_hot is not None and sample.hull_ratio is not None
                     and sample.hull_ratio * 100.0 > s.hull_hot + state.rearm_band):
-                s.hull_hot = None
+                # Clear the red hull highlight only once the threshold has
+                # actually re-armed (confirmed), so one repair spike inside
+                # the noise band does not dismiss it early.
+                hot_key = round(float(s.hull_hot), 2)
+                if state.hull_armed.get(hot_key, True):
+                    s.hull_hot = None
             s.shield_max_mj = sample.shield_max_mj
             s.shields_up = shields_up
             s.armed_text = state.armed_text()
@@ -3466,24 +3757,47 @@ class HudOverlay:
             s.warning = pct <= 25.0
             s.offline = offline
 
+    @staticmethod
+    def _toast_priority(kind: str, threshold: float | None,
+                        hull_threshold: float | None, category: str | None) -> int:
+        if category in ANNOUNCE_PRIORITY:
+            return ANNOUNCE_PRIORITY[category]
+        if kind == "recovery":
+            return ANNOUNCE_PRIORITY[ANNOUNCE_SHIELD_RECOVERY]
+        if kind == "hull":
+            t = 100.0 if hull_threshold is None else float(hull_threshold)
+            return ANNOUNCE_PRIORITY[ANNOUNCE_CRITICAL_HULL if t <= 50.0
+                                     else ANNOUNCE_HULL_WARNING]
+        t = 100.0 if threshold is None else float(threshold)
+        if t <= 0.005:
+            return ANNOUNCE_PRIORITY[ANNOUNCE_CRITICAL_OFFLINE]
+        return ANNOUNCE_PRIORITY[ANNOUNCE_SHIELD_WARNING]
+
     def toast(self, text: str, kind: str, threshold: float | None = None,
-              hull_threshold: float | None = None) -> None:
+              hull_threshold: float | None = None, *,
+              category: str | None = None) -> None:
         now = time.monotonic()
+        priority = self._toast_priority(kind, threshold, hull_threshold, category)
         with self._lock:
             s = self._state
-            s.toast_text = text
-            s.toast_kind = kind
-            s.toast_started = now
-            s.toast_until = now + self._toast_seconds
+            active = bool(s.toast_text) and now < s.toast_until
+            if active and priority < s.toast_priority:
+                # Keep the more important toast on screen unchanged.
+                return
             if threshold is not None:
                 s.hot_threshold = threshold
             if hull_threshold is not None:
                 s.hull_hot = hull_threshold
+            s.toast_text = text
+            s.toast_kind = kind
+            s.toast_priority = priority
+            s.toast_started = now
+            s.toast_until = now + self._toast_seconds
 
     def set_searching(self) -> None:
         with self._lock:
             s = self._state
-            if s.mode == "searching":
+            if s.mode == "searching" and not s.toast_text and not s.toast_priority:
                 return
             s.mode = "searching"
             s.ratio = 0.0
@@ -3495,6 +3809,10 @@ class HudOverlay:
             s.armed_text = ""
             s.restore_text = ""
             s.toast_text = ""
+            s.toast_kind = ""
+            s.toast_priority = 0
+            s.toast_started = 0.0
+            s.toast_until = 0.0
             s.hot_threshold = None
             s.hull_hot = None
 
@@ -3545,8 +3863,10 @@ class HudOverlay:
                 armed_text=s.armed_text, restore_text=s.restore_text,
                 warning=s.warning, offline=s.offline, toast_text=s.toast_text,
                 toast_kind=s.toast_kind, toast_started=s.toast_started,
-                toast_until=s.toast_until, hot_threshold=s.hot_threshold, ticks=s.ticks,
+                toast_until=s.toast_until, toast_priority=s.toast_priority,
+                hot_threshold=s.hot_threshold, ticks=s.ticks,
                 hull_thresholds=s.hull_thresholds, hull_hot=s.hull_hot,
+                poll_hz=s.poll_hz,
             )
 
     def _thread_main(self) -> None:
@@ -3593,8 +3913,8 @@ class HudOverlay:
                     key = (snap.mode, round(snap.ratio, 4), snap.hull_ratio, snap.shield_max_mj,
                            snap.shields_up, snap.armed_text, snap.restore_text, snap.warning,
                            snap.offline, snap.toast_text, snap.toast_kind, toast_active,
-                           progress, snap.hot_threshold, snap.hull_hot, self._move_mode,
-                           self._x, self._y)
+                           snap.toast_priority, progress, snap.hot_threshold, snap.hull_hot,
+                           self._move_mode, self._x, self._y)
                     if key != last_key:
                         img = render_hud(snap, now, show_hull=self._show_hull,
                                          toast_seconds=self._toast_seconds,
@@ -4444,16 +4764,215 @@ def _console_python_exe() -> str:
     return str(exe)
 
 
-def _spawn_picker_console(args: argparse.Namespace) -> int:
-    """Run ``--pick-voice`` in its own console window and return its exit code."""
+def _picker_command(args: argparse.Namespace) -> list[str]:
     cmd = [_console_python_exe(), str(Path(__file__).resolve()), "--pick-voice"]
     if getattr(args, "config", None):
         cmd += ["--config", str(args.config)]
-    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+    return cmd
+
+
+def _picker_env() -> dict[str, str]:
     env = dict(os.environ)
     env["ED_SHIELD_CONSOLE_HOLD"] = "1"  # keep the spawned console up so the result can be read
-    proc = subprocess.Popen(cmd, creationflags=flags, cwd=str(SCRIPT_DIR), env=env)
+    return env
+
+
+def _spawn_picker_console(args: argparse.Namespace) -> int:
+    """Run ``--pick-voice`` in its own console window and wait for it (blocking helper)."""
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+    proc = subprocess.Popen(_picker_command(args), creationflags=flags,
+                            cwd=str(SCRIPT_DIR), env=_picker_env())
     return int(proc.wait())
+
+
+class VoicePickerProcess:
+    """Non-blocking launcher for the voice picker console (one instance at a time)."""
+
+    def __init__(self, args: argparse.Namespace, *, popen: Any = None):
+        self._args = args
+        self._popen = popen or subprocess.Popen
+        self._proc: Any = None
+
+    @property
+    def active(self) -> bool:
+        return self._proc is not None
+
+    def start(self) -> bool:
+        """Launch the picker without waiting; False if one is already open."""
+        if self._proc is not None:
+            return False
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if os.name == "nt" else 0
+        self._proc = self._popen(_picker_command(self._args), creationflags=flags,
+                                 cwd=str(SCRIPT_DIR), env=_picker_env())
+        return True
+
+    def poll(self) -> int | None:
+        """Return the exit code once when the picker has closed, else None."""
+        proc = self._proc
+        if proc is None:
+            return None
+        rc = proc.poll()
+        if rc is None:
+            return None
+        self._proc = None
+        return int(rc)
+
+    def terminate(self) -> None:
+        """Stop a picker that is still open (used on quit)."""
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except OSError:
+            pass
+
+
+class SpeechEngineLoader:
+    """Initializes a replacement TTS engine on a background thread.
+
+    ``poll()`` is non-blocking: it returns True once the attempt finished;
+    ``take_engine()`` then returns the ready engine (or None with ``error``
+    set). The previous engine stays active until the caller swaps it in."""
+
+    def __init__(self, cfg: AppConfig, *, log: Any = None,
+                 phrases: list[str] | None = None, make_tts_fn: Any = None):
+        self.cfg = cfg
+        self._log = log or (lambda _msg: None)
+        self._phrases = list(phrases or [])
+        self._make_tts = make_tts_fn or make_tts
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._cancelled = False
+        self._engine: Any = None
+        self._ready_engine: Any = None
+        self.error = ""
+        self._thread = threading.Thread(target=self._run, name="tts-loader", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def poll(self) -> bool:
+        return self._done.is_set()
+
+    def take_engine(self) -> Any:
+        with self._lock:
+            eng = self._ready_engine
+            self._ready_engine = None
+            return eng
+
+    @staticmethod
+    def _close_engine(eng: Any) -> None:
+        if eng is not None:
+            try:
+                eng.close(drain=False)
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        engine: Any = None
+        cancelled = False
+        try:
+            engine = self._make_tts(self.cfg, log=self._log)
+            with self._lock:
+                self._engine = engine
+                cancelled = self._cancelled
+            if cancelled:
+                return
+            ok = bool(engine.prewarm())
+            with self._lock:
+                cancelled = self._cancelled
+            if not ok or cancelled:
+                if not ok:
+                    self.error = "speech engine did not start"
+                return
+            if self._phrases and hasattr(engine, "prerender"):
+                engine.prerender(self._phrases)
+            with self._lock:
+                if self._cancelled:
+                    cancelled = True
+                else:
+                    self._ready_engine = engine
+                    self._engine = None
+            if cancelled:
+                return
+            engine = None  # ownership transferred to _ready_engine
+        except Exception as exc:
+            self.error = str(exc) or exc.__class__.__name__
+        finally:
+            if engine is not None:
+                self._close_engine(engine)
+                with self._lock:
+                    if self._engine is engine:
+                        self._engine = None
+            self._done.set()
+
+    def cancel(self) -> None:
+        """Abandon the attempt (shutdown): closes any engine already created."""
+        with self._lock:
+            self._cancelled = True
+            engine = self._engine
+            self._engine = None
+            ready = self._ready_engine
+            self._ready_engine = None
+        self._close_engine(engine)
+        if ready is not None and ready is not engine:
+            self._close_engine(ready)
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=1.5)
+
+
+def telemetry_freshness_timeout_s(poll_hz: float) -> float:
+    """Seconds without a valid reading before the live UI stops showing it as live.
+
+    About 1 s at the default 20 Hz; scales with slower configured poll rates so
+    the normal gap between polls is never mistaken for stale telemetry."""
+    return max(1.0, 3.0 / max(0.1, float(poll_hz)))
+
+
+@dataclass
+class TelemetryFreshness:
+    """Tracks missing-poll gaps and decides when readings are stale."""
+
+    timeout_s: float
+    last_valid_at: float | None = None
+    stale: bool = False
+
+    @classmethod
+    def for_poll_rate(cls, poll_hz: float) -> "TelemetryFreshness":
+        return cls(timeout_s=telemetry_freshness_timeout_s(poll_hz))
+
+    def mark_valid(self, now: float) -> tuple[bool, float | None]:
+        """Record a valid reading. Returns (recovered_from_stale, gap_seconds)."""
+        gap = None if self.last_valid_at is None else max(0.0, now - self.last_valid_at)
+        recovered = self.stale
+        self.last_valid_at = now
+        self.stale = False
+        return recovered, gap
+
+    def check_missing(self, now: float) -> tuple[bool, float | None]:
+        """Record a missing reading. Returns (just_became_stale, gap_seconds)."""
+        if self.last_valid_at is None:
+            return False, None
+        gap = max(0.0, now - self.last_valid_at)
+        if not self.stale and gap >= self.timeout_s:
+            self.stale = True
+            return True, gap
+        return False, gap
+
+    def reset(self) -> None:
+        self.last_valid_at = None
+        self.stale = False
 
 
 def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
@@ -4529,7 +5048,6 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
         else:
             con.warn("Tray icon could not start; continuing without it.")
             tray = None
-    recovery_phrases = {state.recovery_phrase_for(r) for r in state.recovery_thresholds}
     watcher = StatusWatcher(cfg.journal_dir)
     proc: ProcessMemory | None = None
     unsupported: ProcessMemory | None = None
@@ -4542,10 +5060,66 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
     next_missing = 0.0
     poll_interval = 1.0 / cfg.poll_hz
     next_tick = time.perf_counter()
+    freshness = TelemetryFreshness.for_poll_rate(cfg.poll_hz)
+    picker = VoicePickerProcess(args)
+    engine_load: SpeechEngineLoader | None = None
+    retired_tts: list[threading.Thread] = []
+
+    def _retire_tts(old: Any) -> None:
+        """Close a replaced engine off the main loop so telemetry keeps polling."""
+        if old is None:
+            return
+        def _close() -> None:
+            try:
+                old.close(drain=False)
+            except Exception:
+                pass
+        t = threading.Thread(target=_close, name="tts-retire", daemon=True)
+        t.start()
+        retired_tts.append(t)
 
     try:
         while True:
             now_wall = time.time()
+
+            # -- deferred voice work (non-blocking): picker close + engine load
+            picker_rc = picker.poll()
+            if picker_rc is not None:
+                if picker_rc == 0:
+                    changed = _read_tts_settings(config_path_for_args(args))
+                    if changed is None:
+                        con.warn("The voice picker closed, but the saved voice settings could not be read.")
+                    elif changed[0] != cfg.tts_voice or changed[1] != cfg.tts_engine:
+                        if not cfg.tts_enabled:
+                            cfg = replace(cfg, tts_voice=changed[0], tts_engine=changed[1])
+                            con.info(f"Voice updated: engine={cfg.tts_engine}, voice={cfg.tts_voice}.")
+                        elif engine_load is not None:
+                            con.warn("A voice switch is already being prepared; "
+                                     "the newest change will apply next time.")
+                        else:
+                            new_cfg = replace(cfg, tts_voice=changed[0], tts_engine=changed[1])
+                            engine_load = SpeechEngineLoader(new_cfg, log=con.warn,
+                                                             phrases=state.all_phrases())
+                            engine_load.start()
+                            con.info(f"Preparing voice: engine={new_cfg.tts_engine}, "
+                                     f"voice={new_cfg.tts_voice}...")
+                else:
+                    con.warn(f"Voice picker exited with code {picker_rc}.")
+            if engine_load is not None and engine_load.poll():
+                job = engine_load
+                engine_load = None
+                engine = job.take_engine()
+                if engine is not None:
+                    old_tts = tts
+                    tts = engine
+                    cfg = job.cfg
+                    con.info(f"Speech switched: {tts_engine_label(cfg)}.")
+                    con.info(f"Voice updated: engine={cfg.tts_engine}, voice={cfg.tts_voice}.")
+                    if old_tts is not None:
+                        _retire_tts(old_tts)
+                else:
+                    con.warn(f"The new voice could not start ({job.error or 'speech engine failed'}); "
+                             "keeping the previous speech engine.")
 
             if tray is not None:
                 action = tray.get_action()
@@ -4561,35 +5135,18 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                         con.info(f'Testing speech ({tts_engine_label(cfg)}): "{text}"')
                         tts.speak(text)
                 elif action == "voice":
-                    con.info("Opening the voice picker...")
-                    try:
-                        rc = _spawn_picker_console(args)
-                    except OSError as exc:
-                        con.warn(f"Could not open the voice picker: {exc}")
+                    if picker.active:
+                        con.info("The voice picker is already open.")
+                    elif engine_load is not None:
+                        con.info("A voice switch is still being prepared; please wait a moment.")
                     else:
-                        if rc == 0:
-                            changed = _read_tts_settings(config_path_for_args(args))
-                            if changed and (changed[0] != cfg.tts_voice or changed[1] != cfg.tts_engine):
-                                old_tts = tts
-                                cfg = replace(cfg, tts_voice=changed[0], tts_engine=changed[1])
-                                if cfg.tts_enabled:
-                                    tts = make_tts(cfg, log=con.warn)
-                                    if tts.prewarm():
-                                        con.info(f"Speech switched: {tts_engine_label(cfg)}.")
-                                        phrases = state.all_phrases()
-                                        if phrases and hasattr(tts, "prerender"):
-                                            tts.prerender(phrases)
-                                    else:
-                                        tts.close(drain=False)
-                                        tts = None
-                                        con.warn("The new voice could not start; speech is off until restart.")
-                                else:
-                                    tts = None
-                                if old_tts is not None:
-                                    old_tts.close(drain=False)
-                                con.info(f"Voice updated: engine={cfg.tts_engine}, voice={cfg.tts_voice}.")
+                        try:
+                            picker.start()
+                        except OSError as exc:
+                            con.warn(f"Could not open the voice picker: {exc}")
                         else:
-                            con.warn(f"Voice picker exited with code {rc}.")
+                            con.info("Opening the voice picker... "
+                                     "(live monitoring continues while it is open)")
                 elif action == "move":
                     if hud is not None:
                         was_moving = hud.is_moving()
@@ -4678,6 +5235,7 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                 last_entity = 0
                 pending_baseline = True
                 next_status_print = 0.0
+                freshness.reset()
                 con.info(f"Attached: pid={pid}, module base=0x{proc.module_base:X}, "
                          f"size={proc.module_size / (1024 * 1024):.1f} MB")
                 con.info(f"Build: {profile.game_version} ({profile.build_id[:12]}...) | {proc.exe_path}")
@@ -4689,6 +5247,8 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
             # -- housekeeping: Status.json + journal tail (4 Hz)
             if now_wall >= next_watch:
                 next_watch = now_wall + 0.25
+                if retired_tts:
+                    retired_tts[:] = [t for t in retired_tts if t.is_alive()]
                 watcher.read_status()
                 for ev in watcher.poll_journal():
                     etype = ev.get("event")
@@ -4720,6 +5280,7 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                 last_entity = 0
                 pending_baseline = True
                 next_missing = 0.0
+                freshness.reset()
                 if hud is not None:
                     hud.set_searching()
                     hud.set_game_pid(None)
@@ -4730,6 +5291,14 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                 continue
 
             if sample is not None:
+                recovered, gap = freshness.mark_valid(time.monotonic())
+                did_baseline = False
+                if recovered:
+                    gap_txt = f" after {gap:.1f}s" if gap is not None else ""
+                    con.info(f"Telemetry recovered{gap_txt}; live updates resumed.")
+                    next_status_print = 0.0
+                    if tray is not None:
+                        tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
                 if pending_baseline or last_entity != sample.entity:
                     if last_entity and last_entity != sample.entity:
                         con.info(f"Player ship entity changed: 0x{last_entity:X} -> 0x{sample.entity:X}; "
@@ -4737,26 +5306,31 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                     state.baseline(sample.ratio, hull_ratio=sample.hull_ratio)
                     last_entity = sample.entity
                     pending_baseline = False
+                    did_baseline = True
                     con.debug(f"Baseline at {sample.ratio * 100:.1f}%; armed: {state.armed_text()}; "
                               f"hull armed: {state.hull_armed_text()}")
-                for phrase in state.update(sample.ratio):
-                    con.announce(phrase, sample.ratio)
+                for ann in state.update_announcements(sample.ratio):
+                    con.announce(ann.text, sample.ratio)
                     if tts is not None:
-                        tts.speak(phrase)
+                        tts.speak(ann.text, category=ann.category)
                     if hud is not None:
-                        is_recovery = phrase in recovery_phrases
-                        hud.toast(phrase, "recovery" if is_recovery else "warning",
-                                  threshold=_phrase_threshold(state, phrase, is_recovery))
-                for phrase in state.update_hull(sample.hull_ratio):
-                    con.announce(phrase, sample.hull_ratio if sample.hull_ratio is not None else 0.0,
+                        is_recovery = ann.category == ANNOUNCE_SHIELD_RECOVERY
+                        hud.toast(ann.text, "recovery" if is_recovery else "warning",
+                                  threshold=_phrase_threshold(state, ann.text, is_recovery),
+                                  category=ann.category)
+                for ann in state.update_hull_announcements(sample.hull_ratio):
+                    con.announce(ann.text, sample.hull_ratio if sample.hull_ratio is not None else 0.0,
                                  label="hull")
                     if tts is not None:
-                        tts.speak(phrase)
+                        tts.speak(ann.text, category=ann.category)
                     if hud is not None:
-                        hud.toast(phrase, "hull",
-                                  hull_threshold=_hull_phrase_threshold(state, phrase))
+                        hud.toast(ann.text, "hull",
+                                  hull_threshold=_hull_phrase_threshold(state, ann.text),
+                                  category=ann.category)
                 if hud is not None:
                     hud.update(sample, state, tracker.live_status if tracker is not None else None)
+                if did_baseline and tray is not None:
+                    tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
                 if cfg.status_line and now_wall >= next_status_print:
                     next_status_print = now_wall + cfg.status_interval_s
                     con.info(format_status_line(sample, tracker, state))
@@ -4766,6 +5340,19 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                     con.debug(f"poll: shield={sample.ratio * 100:.2f}% hull="
                               f"{'n/a' if sample.hull_ratio is None else f'{sample.hull_ratio * 100:.2f}%'} "
                               f"entity=0x{sample.entity:X} slot=0x{sample.slot_addr:X}")
+            elif tracker is not None and freshness.last_valid_at is not None:
+                # Readings are missing: allow a brief transient failure without
+                # flicker, then stop presenting the last sample as live.
+                just_stale, gap = freshness.check_missing(time.monotonic())
+                if just_stale:
+                    state.clear_pending()
+                    if hud is not None:
+                        hud.set_searching()
+                    if tray is not None:
+                        tray.set_status("Waiting for fresh ship telemetry")
+                    gap_txt = f" for {gap:.1f}s" if gap is not None else ""
+                    con.info(f"Telemetry stale{gap_txt} (no valid readings); "
+                             "HUD and tray switched to searching until data returns.")
 
             next_tick += poll_interval
             delay = next_tick - time.perf_counter()
@@ -4778,17 +5365,29 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
         con.info("Stopping.")
         return 0
     finally:
+        picker.terminate()
+        if engine_load is not None:
+            engine_load.cancel()
+            engine_load = None
         if tray is not None:
             tray.stop()
         if hud is not None:
             hud.close()
         if tts is not None:
             tts.close(drain=True, timeout=8.0)
+        deadline = time.monotonic() + 1.5
+        for worker in retired_tts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if worker.is_alive():
+                worker.join(timeout=remaining)
         if proc is not None:
             proc.close()
         if unsupported is not None:
             unsupported.close()
         con.close()
+    return 0
 
 
 # ---------------------------------------------------------------------------

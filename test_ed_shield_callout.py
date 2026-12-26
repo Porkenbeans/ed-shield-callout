@@ -269,8 +269,11 @@ class ThresholdStateTests(unittest.TestCase):
         self.assertEqual(self.feed(st, 74, 4), [])
         self.feed(st, 77, 1)
         self.assertEqual(self.feed(st, 74, 2), [])
-        # Above 77% re-arms 75%
+        # Above 77% re-arms 75%, but only after confirm_samples (2) readings
         self.feed(st, 78, 1)
+        self.assertNotIn(75.0, st.armed_list())
+        self.assertEqual(self.feed(st, 74, 2), [])  # a single 78% spike did not re-arm
+        self.feed(st, 78, 2)
         self.assertIn(75.0, st.armed_list())
         self.assertEqual(self.feed(st, 74, 2), ["Shields 75 percent"])
 
@@ -292,6 +295,8 @@ class ThresholdStateTests(unittest.TestCase):
         self.feed(st, 70, 3)
         self.assertEqual(st.armed_list(), [50.0, 25.0])
         self.feed(st, 80, 1)
+        self.assertEqual(st.armed_list(), [50.0, 25.0])  # one 80% sample is not enough
+        self.feed(st, 80, 1)
         self.assertEqual(st.armed_list(), [75.0, 50.0, 25.0])
 
     def test_baseline_mid_fight_does_not_replay(self) -> None:
@@ -302,8 +307,8 @@ class ThresholdStateTests(unittest.TestCase):
         # 76% is inside the re-arm band (< 77%) -> 75 stays disarmed
         self.feed(st, 76, 2)
         self.assertEqual(self.feed(st, 74, 2), [])
-        # 78% is above 75 + 2 -> 75 re-arms and announces on the next drop
-        self.feed(st, 78)
+        # 78% is above 75 + 2 -> 75 re-arms after confirm_samples and announces on the next drop
+        self.feed(st, 78, 2)
         self.assertEqual(self.feed(st, 74, 2), ["Shields 75 percent"])
 
     def test_confirm_samples_one(self) -> None:
@@ -427,7 +432,7 @@ class WarningRecoveryTests(unittest.TestCase):
         # bouncing around 75 (inside the 2% band) does not repeat the callout
         self.assertEqual(self.feed(st, 74.5, count=3), [])
         self.assertEqual(self.feed(st, 75.2, count=3), [])
-        self.feed(st, 72.5, count=1)  # below 75 - 2 -> recovery 75 re-arms
+        self.feed(st, 72.5, count=2)  # below 75 - 2 for confirm_samples -> recovery 75 re-arms
         self.assertEqual(self.feed(st, 75.5), ["Shields restored to 75 percent."])
 
     def test_recovery_top_epsilon(self) -> None:
