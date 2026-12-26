@@ -1067,6 +1067,34 @@ class TtsEngineTests(unittest.TestCase):
         self.assertIn("en_US-ljspeech-high", esc.list_piper_voices(tts_dir))
         self.assertEqual(esc.list_piper_voices(Path("no_such_dir")), [])
 
+    def test_tts_startup_problem_detects_missing_bundled_files(self) -> None:
+        cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
+        self.assertIsNone(esc.tts_startup_problem(cfg))  # the real project folder has its assets
+        with tempfile.TemporaryDirectory() as td:
+            raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
+            raw["tts"]["dir"] = str(Path(td) / "tts")  # source-only checkout: no models, no pylibs
+            kokoro_cfg = esc.validate_config(raw)
+            problem = esc.tts_startup_problem(kokoro_cfg)
+            self.assertIsNotNone(problem)
+            self.assertIn("Kokoro model not found", problem)
+            raw["tts"]["engine"] = "piper"
+            raw["tts"]["voice"] = "en_US-ljspeech-high"
+            piper_problem = esc.tts_startup_problem(esc.validate_config(raw))
+            self.assertIsNotNone(piper_problem)
+            self.assertIn("Piper voice model not found", piper_problem)
+            raw["tts"]["engine"] = "sapi"
+            raw["tts"]["voice"] = ""
+            self.assertIsNone(esc.tts_startup_problem(esc.validate_config(raw)))
+
+    def test_tts_startup_help_points_to_release_download(self) -> None:
+        text = esc._tts_startup_help("Kokoro model not found: X")
+        self.assertIn("Kokoro model not found: X", text)
+        self.assertIn("ed-shield-callout-main", text)
+        self.assertIn("Code -> Download ZIP", text)
+        self.assertIn(f"{esc.APP_URL}/releases/latest", text)
+        self.assertIn("ED-Shield-Callout.exe", text)
+        self.assertIn("Releases page", text)
+
     def test_kokoro_worker_accepts_per_request_voice(self) -> None:
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
         tts = esc.make_tts(cfg)

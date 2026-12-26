@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
 APP_LICENSE = "GPL-3.0-or-later"
 APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
@@ -2234,6 +2234,33 @@ def make_tts(cfg: "AppConfig", log: Any = None, *, voice: str | None = None,
     )
 
 
+def tts_startup_problem(cfg: "AppConfig") -> str | None:
+    """Return why the configured engine's bundled files are missing, or None if they are present."""
+    if cfg.tts_engine == "sapi":
+        return None
+    return make_tts(cfg)._validate_assets()
+
+
+def _tts_startup_help(problem: str) -> str:
+    """Message shown when speech cannot start because the bundled files are missing."""
+    return (
+        "Speech could not start in ED Shield Callout.\n\n"
+        f"{problem}\n\n"
+        "This usually means you downloaded the source code (the green Code -> Download ZIP "
+        "button gives a folder named ed-shield-callout-main) instead of the ready-to-run "
+        "release. The source copy has no TTS models and no bundled libraries.\n\n"
+        "Download the full ED-Shield-Callout zip from the Releases page:\n"
+        f"{APP_URL}/releases/latest\n\n"
+        "Extract the whole ED-Shield-Callout folder, then run ED-Shield-Callout.exe from it."
+    )
+
+
+def _notify_async(text: str, *, error: bool = False) -> None:
+    """Show a message box from a short-lived thread so the caller keeps running."""
+    threading.Thread(target=_message_box, args=(text, f"{APP_NAME} {APP_VERSION}"),
+                     kwargs={"error": error}, daemon=True, name="ed-msgbox").start()
+
+
 def tts_engine_label(cfg: "AppConfig") -> str:
     if cfg.tts_engine == "sapi":
         return f"Windows SAPI (legacy){f', voice filter {cfg.tts_voice!r}' if cfg.tts_voice else ''}"
@@ -3962,8 +3989,18 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
             tts.close(drain=False)
             tts = None
         else:
-            con.warn(f"{cfg.tts_engine.capitalize()} speech did not start; announcements will print only. "
-                     "Run --test-tts and --list-voices to check the setup.")
+            problem = tts_startup_problem(cfg)
+            if problem:
+                con.warn(f"{cfg.tts_engine.capitalize()} speech did not start ({problem}); "
+                         "announcements will print only.")
+                con.warn("If this is a source checkout (for example a folder named ed-shield-callout-main), "
+                         "it has no bundled TTS models. Get the ready-to-run zip from "
+                         f"{APP_URL}/releases/latest instead.")
+                if windowless:
+                    _notify_async(_tts_startup_help(problem))
+            else:
+                con.warn(f"{cfg.tts_engine.capitalize()} speech did not start; announcements will print only. "
+                         "Run --test-tts and --list-voices to check the setup.")
             tts.close(drain=False)
             tts = None
     else:

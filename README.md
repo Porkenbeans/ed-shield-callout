@@ -1,5 +1,19 @@
 # ED Shield Callout
 
+### ⬇ [Download ED-Shield-Callout (ready to run) from Releases](https://github.com/Porkenbeans/ed-shield-callout/releases/latest)
+
+The release zip (~492 MB) has everything bundled — TTS models, libraries, HUD,
+launcher. Extract the `ED-Shield-Callout` folder and run `ED-Shield-Callout.exe`.
+Requires Windows 10/11 (64-bit) and Python 3.12 (64-bit).
+
+> **Don't use the green `Code` → `Download ZIP` button on the repository page.**
+> That only downloads the source code (a folder named `ed-shield-callout-main`)
+> — no TTS models, no bundled libraries, no `config.json` — so it starts with
+> no voice. The working download is the zip on the
+> [Releases](https://github.com/Porkenbeans/ed-shield-callout/releases/latest)
+> page. (If you already started the source copy, it now shows a message box
+> pointing you to Releases.)
+
 Speaks your Elite Dangerous shield percentage and warnings out loud while you
 fly: **"Shields 75 percent"**, **"Shields 50 percent"**, **"Warning, shields
 have dropped to 25 percent."**, **"Warning, shields have dropped to 10
@@ -22,12 +36,8 @@ warning toast (red), and the persistent `SHIELDS OFFLINE` banner at 0%.*
 else - the Kokoro and Piper TTS packages, their native libraries, the TTS models,
 and Pillow for the HUD - is bundled in the release zip, so there is nothing to
 `pip install`. The tool runs fully offline (no network, no Microsoft voices).
-
-**Download:** grab `ED-Shield-Callout.zip` from the
-[Releases](../../releases) page, extract the `ED-Shield-Callout` folder
-anywhere, and run `ED-Shield-Callout.exe`. (The git repository holds the
-source, tests and docs; the large model files and bundled libraries live in the
-release zip so the repo stays small.)
+(The git repository holds the source, tests and docs; the large model files and
+bundled libraries live in the release zip so the repo stays small.)
 
 Speech uses the open-source **Kokoro-82M** neural TTS engine (via
 `kokoro-onnx`) with the **Bella** voice (`af_bella`), the same voice as the
@@ -41,14 +51,22 @@ or the tray menu); the open-source **Piper** engine
 
 ## Quick start
 
-1. Launch Elite Dangerous (Odyssey 4.5.0.2 is the verified build) and load
+1. Download the release zip from
+   [Releases](https://github.com/Porkenbeans/ed-shield-callout/releases/latest)
+   and extract it. You should have a folder named `ED-Shield-Callout` with
+   `tts\kokoro\` and `tts\pylibs\` inside. (If your folder is called
+   `ed-shield-callout-main` and has no `tts\kokoro`, that's the source zip -
+   delete it and download the release zip instead.)
+2. Launch Elite Dangerous (Odyssey 4.5.0.2 is the verified build) and load
    into your ship.
-2. Double-click **`ED-Shield-Callout.exe`** in this folder (or your desktop
-   **ED Shield Callout** shortcut once you have created it). It starts live
-   mode under `pythonw.exe`, so **no console window opens or stays open** -
-   the tool runs in the background with a shield icon in the system tray.
-   `run_shield_callout.bat` does the same thing (it briefly flashes a command
-   window while starting), and from a terminal you can run:
+3. Double-click **`ED-Shield-Callout.exe`** in the `ED-Shield-Callout` folder
+   (or your desktop **ED Shield Callout** shortcut once you have created it).
+   It starts live mode under `pythonw.exe`, so **no console window opens or
+   stays open** - the tool runs in the background with a shield icon in the
+   system tray. **Windows hides new tray icons behind the `^` arrow** next to
+   the clock: click `^` to find the shield icon and drag it onto the taskbar
+   to pin it. `run_shield_callout.bat` does the same thing (it briefly flashes
+   a command window while starting), and from a terminal you can run:
 
    ```
    python ed_shield_callout.py
@@ -58,10 +76,10 @@ or the tray menu); the open-source **Piper** engine
    for. It also works if you start it *before* the game - it waits for
    `EliteDangerous64.exe`.
 
-3. Leave it running. It attaches read-only, locks onto your ship, baselines
+4. Leave it running. It attaches read-only, locks onto your ship, baselines
    silently at your current shield level, then announces warnings and recovery
    callouts as they are crossed.
-4. To stop it, right-click (or left-click) the shield icon in the system tray
+5. To stop it, right-click (or left-click) the shield icon in the system tray
    and choose **Quit ED Shield Callout** (or press `Ctrl+C` if you started it
    from a console window).
 
@@ -148,6 +166,10 @@ in `launcher/EDShieldCalloutLauncher.cs`. It never opens a terminal:
   `%ProgramFiles%\Python312`, `C:\Python312`, then `py -3.12`. If none is
   found or the exe was run straight from inside a zip, a message box explains
   what to do (and `ed_shield_callout_launcher.log` records it).
+- If live mode starts windowless and speech cannot start because the bundled
+  TTS files are missing (source-only download), a message box explains that
+  the source copy has no models and links to the Releases page; the HUD and
+  tray icon still come up.
 - Rebuild it after editing the `.cs` (needs the .NET Framework 4 `csc.exe`,
   present on every Windows 10/11):
 
@@ -550,6 +572,13 @@ for the system default. It is not used by default.
 
 ## Troubleshooting
 
+- **No voice at all / log says `Kokoro model not found`**: you are almost
+  certainly running the source download (folder `ed-shield-callout-main` from
+  the green `Code` → `Download ZIP` button) instead of the release zip. The
+  windowless launcher now shows a message box explaining this and linking to
+  the Releases page; grab `ED-Shield-Callout-<version>.zip` from
+  [Releases](https://github.com/Porkenbeans/ed-shield-callout/releases/latest)
+  and run the exe from that extracted folder.
 - **`--test-tts` says Speech FAILED**: run `--list-voices` to confirm the
   engine's files exist (`tts/kokoro/kokoro-v1.0.onnx` + `voices-v1.0.bin` for
   `"kokoro"`, or `tts/voices/<voice>.onnx` + `.json` for `"piper"`); check that
@@ -607,7 +636,7 @@ python -m unittest -v test_ed_shield_callout.py
 python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 ```
 
-The 78 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
+The 80 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
 parsers, the threshold state machine (baseline, confirmation, burst crossing,
 hysteresis, shields-down, per-threshold warning phrases, the 10%..0% countdown
 and the 25%/50%/75%/100% recovery callouts with their own hysteresis), the
@@ -621,9 +650,10 @@ alternative, SAPI opt-in, rate mapping, voice listing), the voice picker
 (catalog grouping, suffix matching/ambiguity, localized audition lines,
 per-request `voice`/`lang` worker protocol, `--voice` one-run override,
 atomic `config.json` save preserving other keys, scripted picker sessions),
-copyright/license notices (`--version` output, `NOTICE`, source headers), and
-the TTS queue (drop-stale replacement, pre-render priority, WAV cache reuse,
-cache key separation by voice/speed).
+copyright/license notices (`--version` output, `NOTICE`, source headers),
+missing-bundle detection and the wrong-download help text, and the TTS queue
+(drop-stale replacement, pre-render priority, WAV cache reuse, cache key
+separation by voice/speed).
 
 ---
 

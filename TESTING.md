@@ -9,7 +9,7 @@ layer 4 is the real end-to-end check in game.
 python -m unittest -v test_ed_shield_callout.py
 ```
 
-Expected: 78 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
+Expected: 80 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
 burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
 10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
@@ -25,7 +25,8 @@ selection (Kokoro default, Piper alternative, SAPI opt-in), the voice picker
 config save that preserves other keys / creates a default config, scripted
 picker sessions for save/next/quit/preview), the copyright/license notices
 (`--version` output, `NOTICE` text, copyright + SPDX headers on every source
-file), and the TTS queue/cache (drop-stale replacement, pre-render priority,
+file), detection of missing bundled TTS files with the "wrong download" help
+text, and the TTS queue/cache (drop-stale replacement, pre-render priority,
 WAV cache reuse, cache key separation).
 
 ## 2. State machine dry run (no game, no audio)
@@ -157,6 +158,15 @@ Start-Process .\ED-Shield-Callout.exe -ArgumentList --version -Wait -PassThru
   (or `pythonw.exe` with arguments when the exe is absent).
 - Rename `ed_shield_callout.py` temporarily or move the exe alone: the
   launcher shows a message box and writes `ed_shield_callout_launcher.log`.
+- Wrong-download check (mirrors what a visitor gets from the repo's green
+  `Code` → `Download ZIP` button): copy only the tracked source files
+  (`ed_shield_callout.py`, `config.json` removed, no `tts/kokoro`, no
+  `tts/pylibs`) into an empty folder, run the exe / bat with no arguments.
+  The log should say `Kokoro speech did not start (Kokoro model not found:
+  ...\tts\kokoro\kokoro-v1.0.onnx)` and mention
+  `https://github.com/Porkenbeans/ed-shield-callout/releases/latest`, and a
+  message box should appear starting `Speech could not start in ED Shield
+  Callout.` with the Releases link while the tray icon still comes up.
 
 ## 4. In-game verification (Elite running, loaded in your ship)
 
