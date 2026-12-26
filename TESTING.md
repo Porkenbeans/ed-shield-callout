@@ -1,0 +1,285 @@
+# Testing ED Shield Callout
+
+Four layers, cheapest first. Layers 1-3 work right now without Elite running;
+layer 4 is the real end-to-end check in game.
+
+## 1. Unit tests (no game, no audio)
+
+```powershell
+python -m unittest -v test_ed_shield_callout.py
+```
+
+Expected: 77 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
+StatusManager parsers, the threshold state machine (baseline, confirm samples,
+burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
+10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
+hysteresis), the memory reader against a synthetic image of the 4.5.0.2
+layout (NPC vs player selection, moving status slot, vtable corruption relock,
+entity change relock, sole-candidate fallback, slab size limit, lock-problem
+log throttling), Status.json/journal tailing, config validation (including the
+`hud` block, non-finite number rejection and `--hud` / `--no-hud` /
+`--hud-preview` flags), HUD frame rendering and state transitions, TTS engine
+selection (Kokoro default, Piper alternative, SAPI opt-in), the voice picker
+(catalog grouping, suffix resolution and ambiguity, localized audition lines,
+`voice`/`lang` in the worker request payload, `--voice` one-run override,
+config save that preserves other keys / creates a default config, scripted
+picker sessions for save/next/quit/preview), and the TTS queue/cache
+(drop-stale replacement, pre-render priority, WAV cache reuse, cache key
+separation).
+
+## 2. State machine dry run (no game, no audio)
+
+```powershell
+python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
+```
+
+Expected `>>> SPEAK:` lines exactly:
+
+| step | input | expected |
+|---|---|---|
+| 1 | 100 | `baseline (armed: 75, 50, 25, 10-0)` |
+| 3 | 74 | `"Shields 75 percent"` |
+| 5 | 49 | `"Shields 50 percent"` |
+| 7 | 24 | `"Warning, shields have dropped to 25 percent."` |
+| 9 | 9.5 | `"Warning, shields have dropped to 10 percent."` |
+| 11 | 8.5 | `"Shields 9 percent"` |
+| 13 | 4.5 | `"Warning, shields have dropped to 5 percent."` |
+| 15 | 0.0 | `"Shields offline. Take evasive maneuvers."` |
+| 17 | 25.0 | `"Shields restored to 25 percent."` |
+| 19 | 50.0 | `"Shields restored to 50 percent."` |
+| 21 | 75.0 | `"Shields restored to 75 percent."` |
+| 23 | 100.0 | `"Shields fully restored."` |
+
+The full countdown is visible with `--verbose`; useful extra checks:
+`--thresholds 90,50,10` (thresholds without phrase entries fall back to
+`"Shields {pct} percent"`), `--confirm-samples 1` (speaks on the first
+sample), and a config with `"recovery_thresholds": []` to confirm recovery
+callouts are silent.
+
+## 2b. HUD overlay preview (no game, no audio)
+
+```powershell
+python ed_shield_callout.py --hud-preview
+```
+
+A click-through panel appears near the bottom-left for about 13 seconds and
+walks through the demo sequence (100 -> 88 -> 74 -> 62 -> 49 -> 38 -> 24 -> 18
+-> 9 -> 4 -> 0 -> 12 -> 25 -> 50 -> 75 -> 100), showing amber cruising,
+red warning toasts, the `SHIELDS OFFLINE` banner at 0%, and cyan recovery
+toasts. It should never steal focus or block clicks. `--hud-preview --no-hud`
+is rejected by design (`--hud-preview` forces the HUD on). In live mode the
+panel shows `SEARCHING FOR SHIP` until the game locks, then live values.
+
+## 3. Speech tests (audio, no game)
+
+```powershell
+python ed_shield_callout.py --list-voices
+python ed_shield_callout.py --test-tts
+python ed_shield_callout.py --simulate "100,74*2,24*2,9.5*2,4.5*2,0*2,25*2,100*2" --speak
+```
+
+- `--list-voices` should show the Kokoro groups with `af_bella  <- current` in
+  the American female row, the Piper voices below (`en_US-ljspeech-high`), and
+  SAPI voices listed only as optional legacy.
+- `--test-tts` prints `Testing speech (Kokoro (open source) voice 'af_bella',
+  speed 1.0 (normal)): "Shields 75 percent. Shields 50 percent. Warning,
+  shields have dropped to 25 percent."` then should audibly say that in the
+  Bella voice (not Microsoft Zira/David) and print `Speech OK.`
+- `--simulate ... --speak` should speak every `>>> SPEAK:` line in order,
+  including the special warning/recovery phrases, with a short pause between
+  them. The simulation disables drop-stale so no line is skipped; each new
+  phrase takes ~1.5-2 s to synthesize (the first call also pays the model
+  load), and repeated runs reuse `tts/cache/` and start immediately.
+
+## 3b. Voice picker and no-console launcher (audio, no game)
+
+Voice picker:
+
+```powershell
+choose_voice.bat
+python ed_shield_callout.py --pick-voice --config "$env:TEMP\esc_test_config.json"
+python ed_shield_callout.py --voice emma --test-tts --config "$env:TEMP\esc_test_config.json"
+```
+
+- `choose_voice.bat` opens a console showing `Current voice: af_bella (kokoro) -
+  Bella (American English female)`, Kokoro language/gender groups (`American
+  English female (8)  <- current`, ...), then `Piper voices (installed
+  locally)` with `Piper (installed voices) (1)` and the `p` / `q` lines.
+- Pick a group (e.g. `3` for British English female): the voices are listed
+  numbered; pick one and it speaks the callout sample in that voice, then
+  shows `[Enter] save ... [r] replay ... [n] next voice ... [b] back ... [q]
+  cancel`. `n` auditions the next voice; `r` replays; `b` returns to the list;
+  `q` exits without touching `config.json`.
+- Pressing `Enter` prints `Saved: engine=kokoro, voice=<name> -> <config path>`
+  and only `tts.voice` / `tts.engine` change in the config (other keys,
+  formatting and comments-free layout survive; nothing else is rewritten).
+- Type `bella` or `emma` at the main menu or inside a group to audition by
+  nickname; ambiguous nicknames (e.g. `dora` exists as `ef_dora` and `pf_dora`)
+  are reported as unknown there, so use the numbered list or the full name
+  (`--voice dora` on the command line says `'dora' is ambiguous: ef_dora,
+  pf_dora`).
+- Non-English groups speak the same callout line in their language (e.g.
+  Spanish female: `Escudos al 75 por ciento...`); all nine languages are
+  bundled and synthesize without errors.
+- A `picker_*` temp folder may appear under `tts/cache/` during the session and
+  is removed when the picker exits. `--voice NAME` overrides the voice for one
+  run only and leaves `config.json` byte-identical.
+- Test the tray-driven picker last: right-click the tray icon, **Voice
+  picker...**, pick a voice, press Enter, then Enter again to close the
+  spawned console. The live log should show `Opening the voice picker...`,
+  `Voice updated: engine=..., voice=...`, and `Speech switched: ...` - then
+  **Test voice** should speak in the new voice.
+
+No-console launcher (with the release build, or run `launcher\build_launcher.bat`
+first):
+
+```powershell
+.\ED-Shield-Callout.exe                      # live mode, no console window
+.\ED-Shield-Callout.exe --simulate "100,74*2" --no-tts   # opens a console, exits 0
+Start-Process .\ED-Shield-Callout.exe -ArgumentList --version -Wait -PassThru
+```
+
+- `.\ED-Shield-Callout.exe` with no arguments returns immediately, creates no
+  window, and `ed_shield_callout.log` starts with `ED Shield Callout <version>
+  ...`, `Speech ready ...`, `HUD overlay ready.`, `Tray icon ready ...`,
+  `Waiting for EliteDangerous64.exe to start...`.
+- The shield icon appears in the system tray; right-click shows the status
+  line, **Test voice**, **Voice picker...**, **Open log file**, **Quit ED
+  Shield Callout**. Test voice speaks the 75/50/25 lines; Open log opens the
+  log in Notepad; Quit stops the pythonw process and removes the icon.
+- Launching a second `ED-Shield-Callout.exe` shows the "already running"
+  message box instead of starting a second instance.
+- `run_shield_callout.bat` with no arguments does the same (via `pythonw.exe`,
+  with a brief console flash); `run_shield_callout.bat --list-voices` runs in
+  console mode.
+- `create_desktop_shortcut.ps1` should print `target: ...\ED-Shield-Callout.exe`
+  (or `pythonw.exe` with arguments when the exe is absent).
+- Rename `ed_shield_callout.py` temporarily or move the exe alone: the
+  launcher shows a message box and writes `ed_shield_callout_launcher.log`.
+
+## 4. In-game verification (Elite running, loaded in your ship)
+
+Do this in Solo or a private group first. Keep the console window visible.
+
+### 4a. Snapshot check: `--diagnose`
+
+```powershell
+python ed_shield_callout.py --diagnose
+```
+
+What a healthy run looks like:
+
+- `Process: EliteDangerous64.exe pid=...`, `Module:` base/size, `SHA-256:
+  b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae`,
+  `Profile: Elite Dangerous 4.5.0.2`.
+- `Status.json (...)`: file age small (a few seconds), Flags / ShieldsUp and
+  Fuel matching what the game is doing.
+- `--- Live StatusManager probe ---`: anchor -> slab plausible, `instance
+  0x... (vtable OK)`, `fuel_main` / `fuel_reservoir` close to Status.json
+  fuel, `ShieldsUp` matching.
+- `--- FuelManager ---`: 7 candidates typically. Your ship is the one matching
+  live StatusManager fuel, with a higher score (burn > 0 adds +4; matching
+  main adds +4; matching reservoir adds +2).
+- `--- DefenceSystem ---`: 7 candidates typically; your ship's shields % and
+  hull % should move the right way when you take damage / regenerate, and
+  shield charge (MJ) should be plausible for your shield generator.
+- `--- Lock result ---`: `LOCKED: entity=0x... slot=0x...` and `Shields=...%`
+  matching the `DefenceSystem` candidate for that entity. Exit code `0`.
+
+If it prints `NOT LOCKED`, it also prints the reason (unreadable slab, N
+candidates, no slot for entity, ...). Send that whole output.
+
+### 4b. One-shot reading: `--once`
+
+```powershell
+python ed_shield_callout.py --once --wait 10
+```
+
+Expected: `Shields: 82.3%  Hull: 97.0%  Entity: 0x...  Slot: 0x...` and exit
+code 0. Run it again after a few seconds of shield regen (or after taking a
+hit) and confirm the percentage moved in the right direction.
+
+### 4c. Live loop: controlled threshold tests
+
+Start `python ed_shield_callout.py` (or `run_shield_callout.bat`) while in your
+ship at full shields. Expected startup: `Speech ready (Kokoro ...)`,
+`Attached: pid=...`, `Build: 4.5.0.2 ...`, then a status line every 5 s:
+
+```
+Shields 100.0% | Hull 99.6% | shield 7195 MJ | ShieldsUp=yes | fuel 32.0/0.86 | armed: 75, 50, 25, 10-0 | restore armed: (none)
+```
+
+Nothing is spoken yet. With `--verbose` you also see `Pre-rendering 18 callouts
+in the background (cached in tts/cache)`; after ~30-45 s the first run has all
+18 phrases cached and `tts/cache/` holds that many `.wav` files.
+
+**Test "burst" + re-arm with Silent Running (no combat needed):**
+1. Bind/toggle Silent Running while stationary in normal space. Shields
+   collapse to 0 in one step, so the tool should speak only the lowest crossed
+   threshold: **"Shields offline. Take evasive maneuvers."** (25, 10, 5 are
+   consumed silently).
+2. Watch the status line while shields are down; `armed:` should be `(none)`
+   and `restore armed:` should be `100, 75, 50, 25`.
+3. Toggle Silent Running off and wait for shields to regenerate. No warning
+   callouts happen on the way up. Expected recovery callouts as shields rise
+   past each level (2 consecutive polls over it): **"Shields restored to 25
+   percent."**, **"Shields restored to 50 percent."**, **"Shields restored to
+   75 percent."**, **"Shields fully restored."**. `restore armed:` shrinks as
+   each fires, and `armed:` returns to `75, 50, 25, 10-0` once above 77%.
+
+**Test each warning with real damage:** take shield hits from an NPC, a
+wingmate, or by bumping a station/asteroid, walking shields down through each
+level:
+- crossing 75% -> **"Shields 75 percent"**
+- crossing 50% -> **"Shields 50 percent"**
+- crossing 25% -> **"Warning, shields have dropped to 25 percent."**
+- crossing 10% -> **"Warning, shields have dropped to 10 percent."**
+- crossing 9, 8, 7, 6% -> **"Shields 9 percent"** ... **"Shields 6 percent"**
+- crossing 5% -> **"Warning, shields have dropped to 5 percent."**
+- crossing 4, 3, 2, 1% -> **"Shields 4 percent"** ... **"Shields 1 percent"**
+- reaching 0% -> **"Shields offline. Take evasive maneuvers."**
+- hovering at 74-77% should NOT repeat 75% (hysteresis: only re-arms above 77%);
+  hovering at 75% after the recovery callout should NOT repeat "restored to
+  75%" (re-arms only below 73%).
+- after regenerating above 77%, take another hit past 75% -> **"Shields 75
+  percent"** again. After dipping below 73% and regenerating past 75% ->
+  **"Shields restored to 75 percent."** again.
+- note on bursts: if one hit jumps across several thresholds, only the lowest
+  crossed one speaks (e.g. 12% -> 4% says "Shields 4 percent", skipping the 10
+  and 5 special lines). The console still logs the intermediate `armed:` state.
+
+**Test fast-countdown pacing:** during the damage run, if shields fall several
+percent per second, you may hear a special phrase followed by only the latest
+number (e.g. "Warning, shields have dropped to 10 percent." then "Warning,
+shields have dropped to 5 percent." then "Shields offline..."). That is
+`tts.drop_stale` working: queued-but-unspoken
+stale percentages are skipped so the voice stays current; the console log
+shows every line that was triggered. Set `"drop_stale": false` to hear every
+single line in order instead.
+
+**Test silent baseline:** get your shields below 75% (e.g. ~60%) before
+starting the tool, then launch it. The status line should show `armed: 50, 25,
+10-0` and `restore armed: 100, 75`; nothing is spoken for the 75% you were
+already below. Crossing 50% later speaks normally, and regenerating past 75%
+and 100% plays their recovery callouts.
+
+**Test ship-change relock:** dock, swap to another ship in the shipyard (or
+use the journal `Resurrect`/`Died` path by dying/redeploying). Expected log:
+`Journal: ShipyardSwap (...) -> relocking, re-baselining`, then a fresh
+baseline with no spurious announcements.
+
+**Test game exit handling:** close Elite while live mode is running. Expected:
+`EliteDangerous64.exe exited (pid ...).` and it goes back to `Waiting for
+EliteDangerous64.exe to start...`.
+
+`--verbose` adds per-poll debug lines (shield/hull %, entity, slot) and
+journal `ShieldState`/`HullDamage` notes while you test. If `announce_down:
+true` is set in `config.json`, also verify **"Shields down"** at 0% in
+addition to the 0% phrase, and that it does not repeat until shields recover
+above `down_epsilon + 2.0`.
+
+### What to report back if something fails
+
+Run `--diagnose` while loaded in your ship and share the whole output; if it
+locks but callouts misbehave, run live mode with `--verbose --log-file
+shield_test.log`, reproduce, and share `shield_test.log`.

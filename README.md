@@ -1,0 +1,672 @@
+# ED Shield Callout
+
+Speaks your Elite Dangerous shield percentage and warnings out loud while you
+fly: **"Shields 75 percent"**, **"Shields 50 percent"**, **"Warning, shields
+have dropped to 25 percent."**, **"Warning, shields have dropped to 10
+percent."**, a live countdown from 9% down to 1% with **"Warning, shields
+have dropped to 5 percent."** at 5% and **"Shields offline. Take evasive
+maneuvers."** at 0%, then **"Shields restored to 25 / 50 / 75 percent."** and **"Shields
+fully restored."** as they regenerate.
+The game only announces shields online / offline; this tool reads the live
+shield ratio from the game process (read-only, no injection, no memory writes)
+and calls out thresholds as your shields cross them. An optional click-through
+HUD overlay mirrors the same state on screen (shield %, MJ, hull, armed
+thresholds, warning/recovery toasts).
+
+![ED Shield Callout HUD - cruising, warning toast, shields offline](hud_screenshot.png)
+
+*The real overlay, rendered by the tool's own HUD code: cruising (amber), a
+warning toast (red), and the persistent `SHIELDS OFFLINE` banner at 0%.*
+
+**Requirements:** Windows 10/11 (64-bit) and Python 3.12 (64-bit). Everything
+else - the Kokoro and Piper TTS packages, their native libraries, the TTS models,
+and Pillow for the HUD - is bundled in the release zip, so there is nothing to
+`pip install`. The tool runs fully offline (no network, no Microsoft voices).
+
+**Download:** grab `ED-Shield-Callout.zip` from the
+[Releases](../../releases) page, extract the `ED-Shield-Callout` folder
+anywhere, and run `ED-Shield-Callout.exe`. (The git repository holds the
+source, tests and docs; the large model files and bundled libraries live in the
+release zip so the repo stays small.)
+
+Speech uses the open-source **Kokoro-82M** neural TTS engine (via
+`kokoro-onnx`) with the **Bella** voice (`af_bella`), the same voice as the
+[hexgrad/Kokoro-TTS](https://huggingface.co/spaces/hexgrad/Kokoro-TTS) Space.
+No Microsoft voice and no network connection are involved. All 54 bundled
+voices are selectable from the built-in **voice picker** (`choose_voice.bat`
+or the tray menu); the open-source **Piper** engine
+(`en_US-ljspeech-high`) is still available as an alternative in `config.json`.
+
+---
+
+## Quick start
+
+1. Launch Elite Dangerous (Odyssey 4.5.0.2 is the verified build) and load
+   into your ship.
+2. Double-click **`ED-Shield-Callout.exe`** in this folder (or your desktop
+   **ED Shield Callout** shortcut once you have created it). It starts live
+   mode under `pythonw.exe`, so **no console window opens or stays open** -
+   the tool runs in the background with a shield icon in the system tray.
+   `run_shield_callout.bat` does the same thing (it briefly flashes a command
+   window while starting), and from a terminal you can run:
+
+   ```
+   python ed_shield_callout.py
+   ```
+
+   The launcher auto-locates Python 3.12, which `tts/pylibs` was installed
+   for. It also works if you start it *before* the game - it waits for
+   `EliteDangerous64.exe`.
+
+3. Leave it running. It attaches read-only, locks onto your ship, baselines
+   silently at your current shield level, then announces warnings and recovery
+   callouts as they are crossed.
+4. To stop it, right-click (or left-click) the shield icon in the system tray
+   and choose **Quit ED Shield Callout** (or press `Ctrl+C` if you started it
+   from a console window).
+
+The tray menu (shown whenever live mode runs without a console, or with
+`--tray`) has:
+
+| Menu item | What it does |
+|---|---|
+| `Shields 88.4% - live` | Disabled status line (shows what the tool is doing). |
+| **Test voice** | Speaks the first three callouts through the configured voice. |
+| **Voice picker...** | Opens the voice picker in its own console; saving a new voice switches live speech on the fly (no restart). |
+| **Open log file** | Opens `ed_shield_callout.log` / your `log_file` in Notepad. |
+| **Quit ED Shield Callout** | Stops the tool cleanly. |
+
+Windowless runs log to `ed_shield_callout.log` next to the script (unless
+`log_file` is set in `config.json`). Only one copy of live mode can run at a
+time; starting a second one shows a short message instead of doubling the
+callouts. Fatal startup errors appear in a message box (and the log) instead
+of vanishing silently.
+
+The desktop shortcut is created by `create_desktop_shortcut.ps1` (it also
+generates the shield icon `ed_shield_callout.ico` if missing). It targets
+`ED-Shield-Callout.exe` when present, or `pythonw.exe ed_shield_callout.py`
+otherwise. Re-run it if you move this folder or want the shortcut back:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\create_desktop_shortcut.ps1
+```
+
+Before flying, check the voice - or pick a new one with `choose_voice.bat`:
+
+```
+choose_voice.bat
+python ed_shield_callout.py --pick-voice
+python ed_shield_callout.py --test-tts
+python ed_shield_callout.py --voice emma --test-tts
+python ed_shield_callout.py --list-voices
+python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,4.5*2,0*2,25*2,100*2" --speak
+```
+
+---
+
+## Modes
+
+| Command | What it does |
+|---|---|
+| `ED-Shield-Callout.exe` | No-console launcher: live mode under `pythonw.exe` with a tray icon. With a CLI flag (e.g. `--pick-voice`, `--test-tts`) it opens a console for that mode instead. |
+| `run_shield_callout.bat` | No-argument launch starts live mode under `pythonw.exe` too (briefly flashes a console); with any argument it runs that console mode and pauses on error. |
+| `python ed_shield_callout.py` | Live mode in the current console: attach to the game and call out shield thresholds. |
+| `--diagnose` | Dump process, build SHA-256, Status.json, live StatusManager, FuelManager/DefenceSystem slots and the lock result. Run this first if live mode cannot lock. |
+| `--once [--wait N]` | Wait up to N seconds (default 10) for one valid reading, print shield/hull %, exit. |
+| `--simulate "100,74*3,49*2,24*2"` | Offline state-machine test. Values are percentages; `value*N` repeats a value N times. Add `--speak` to actually play announcements. |
+| `--pick-voice` | Interactive voice picker: browse by language/gender, audition voices with real callouts, save the chosen one to `config.json`. `choose_voice.bat` runs this. |
+| `--voice NAME` | Use a different voice for one run without changing `config.json`. Accepts the full name (`af_heart`) or a unique suffix (`heart`, `emma`, `bella`). |
+| `--test-tts` | Speak the first three configured callouts (75%, 50%, 25%) through the configured engine and exit. |
+| `--list-voices` | List Kokoro voices in `tts/kokoro`, Piper voices in `tts/voices`, and optional legacy SAPI voices. |
+| `--no-tts` | Print announcements only, no speech. |
+| `--hud` / `--no-hud` | Force the HUD overlay on / off for this run (overrides `hud.enabled`). |
+| `--hud-preview` | Show the HUD overlay with a ~13 s demo sequence and exit (no game or speech needed). |
+| `--tray` / `--no-tray` | Show the tray icon even in a console / suppress it. It is automatic when running without a console (`pythonw.exe`, `ED-Shield-Callout.exe`). |
+| `--quiet` / `--verbose` | Less / more console output (announcements are always printed). |
+| `--thresholds "90,75,50,25"` | Override thresholds for this run. |
+| `--confirm-samples N` | Override how many consecutive polls below a threshold are required. |
+| `--config PATH` | Use a specific config JSON (default: `config.json` next to the script). |
+| `--log-file PATH` | Append console output to a log file. |
+
+Exit codes: `0` success, `1` reading/lock/TTS failure, `2` bad arguments/config or game not running.
+
+### Running without a console window
+
+`ED-Shield-Callout.exe` is a tiny (16 KB) Windows GUI launcher whose source is
+in `launcher/EDShieldCalloutLauncher.cs`. It never opens a terminal:
+
+- **No arguments** (or only live-mode flags such as `--config`, `--voice`,
+  `--tray`, `--verbose`): starts `pythonw.exe ed_shield_callout.py ...` in the
+  background and exits immediately. Speech, HUD and tray icon run silently.
+- **A console flag** (`--pick-voice`, `--test-tts`, `--list-voices`,
+  `--diagnose`, `--once`, `--simulate`, `--hud-preview`, `--help`,
+  `--version`): opens a console window for that mode and waits for it; the
+  picker / list / test modes wait for Enter before closing so you can read
+  the result.
+- It looks for Python 3.12 in this order: the `ED_SHIELD_PYTHON` environment
+  variable (folder or exe path), `%LOCALAPPDATA%\Programs\Python\Python312`,
+  `%ProgramFiles%\Python312`, `C:\Python312`, then `py -3.12`. If none is
+  found or the exe was run straight from inside a zip, a message box explains
+  what to do (and `ed_shield_callout_launcher.log` records it).
+- Rebuild it after editing the `.cs` (needs the .NET Framework 4 `csc.exe`,
+  present on every Windows 10/11):
+
+  ```bat
+  launcher\build_launcher.bat
+  ```
+
+If you prefer no extra binary, `pythonw.exe ed_shield_callout.py` or the
+desktop shortcut fallback do the same thing from Python.
+
+---
+
+## How the callouts behave
+
+**Warnings (shields falling)** - default thresholds `75, 50, 25, 10, 9, 8, 7,
+6, 5, 4, 3, 2, 1, 0`:
+
+| Crossing down | Spoken line |
+|---|---|
+| 75% | "Shields 75 percent" |
+| 50% | "Shields 50 percent" |
+| 25% | "Warning, shields have dropped to 25 percent." |
+| 10% | "Warning, shields have dropped to 10 percent." |
+| 9% - 6% | "Shields 9 percent" ... "Shields 6 percent" |
+| 5% | "Warning, shields have dropped to 5 percent." |
+| 4% - 1% | "Shields 4 percent" ... "Shields 1 percent" |
+| 0% | "Shields offline. Take evasive maneuvers." |
+
+**Regeneration (shields rising)** - default recovery thresholds `25, 50, 75,
+100`:
+
+| Crossing up | Spoken line |
+|---|---|
+| 25% | "Shields restored to 25 percent." |
+| 50% | "Shields restored to 50 percent." |
+| 75% | "Shields restored to 75 percent." |
+| 100% | "Shields fully restored." |
+
+- **Per-threshold phrases**: `phrases` maps a percentage to a custom line
+  (`{"75": "Shields 75 percent", ...}`); any threshold without an entry falls
+  back to the `phrase` template (`"Shields {pct} percent"`). Same for
+  `recovery_phrases` / `recovery_phrase`.
+- **Confirmation**: shields must read at or beyond the threshold for
+  `confirm_samples` consecutive polls (default 2 at 20 Hz, so ~100 ms) before
+  speaking. This rejects single-poll float noise.
+- **Silent baseline**: when the tool locks on, or when the player ship changes
+  (journal `Loadout`, `ShipyardSwap`, `Resurrect`, `Died`), thresholds already
+  below the current level are NOT announced. You only hear what you cross from
+  there on. Recovery thresholds are armed silently only if shields start below
+  `recovery_threshold - rearm_band` (e.g. locking at 60% arms "restored to 75%"
+  and "fully restored", not 25/50).
+- **Bursts**: if one hit crosses several thresholds at once, only the lowest
+  crossed threshold is announced (e.g. 100% -> 0% says "Shields offline. Take
+  evasive maneuvers."; 95% -> 40% says "Shields 50 percent"). On regeneration,
+  crossing several recovery thresholds at once announces only the highest.
+- **Hysteresis**: a warning threshold re-arms only after shields recover above
+  `threshold + rearm_band` (default `2` points); a recovery threshold re-arms
+  only after shields fall below `threshold - rearm_band`. Loitering around 75%
+  or bouncing 75.2 <-> 74.6 does not repeat either callout.
+- **Fast countdown pacing**: `tts.drop_stale` (default `true`) keeps the
+  speaker from falling behind - a newer announcement replaces one that is
+  queued but has not started yet (the console still prints every line). All
+  phrases are also pre-rendered into `tts/cache/` in the background after
+  launch, so once cached a callout starts playing immediately.
+- **Legacy shields-down callout**: `announce_down: true` still adds the old
+  `down_phrase` at `<= down_epsilon` on top of threshold `0` (off by default;
+  the `0%` entry in `thresholds`/`phrases` covers shields offline now).
+
+---
+
+## How it finds your ship
+
+Elite Dangerous build 4.5.0.2 (`EliteDangerous64.exe` SHA-256
+`b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae`) is
+verified. At startup the tool:
+
+1. Opens `EliteDangerous64.exe` with `OpenProcess` + `ReadProcessMemory` only.
+2. Hashes the exe on disk and looks up the build's verified offset profile.
+   Unknown builds fail closed: it prints the SHA-256 and waits for the game to
+   exit, never guessing offsets.
+3. Reads the `FuelManager` component slab and picks the player's slot by
+   scoring candidates (fuel burn rate, match with live `StatusManager` fuel, or
+   fresh `Status.json` fuel as fallback).
+4. Uses that slot's **entity pointer** to pick the matching `DefenceSystem`
+   slot, whose Cobra XOR-encoded floats give shield ratio (`+0x638`), current
+   shield charge in MJ (`+0x658`, equals your max shield MJ at 100%), hull
+   ratio (`+0x698`). If FuelManager cannot be
+   resolved but the DefenceSystem slab has exactly one valid candidate, it
+   locks that one.
+5. Watches the official `Status.json` and the newest `Journal.*.log` for ship
+   changes, and periodically checks that the locked slots still belong to the
+   player. Any mismatch drops the lock and re-locks; ship changes also
+   re-baseline silently.
+
+> Note: `Status.json` and the Journal do not contain a shield percentage; the
+> `DefenceSystem` memory read is what makes percentage callouts possible.
+
+---
+
+## Is this allowed? (FAQ)
+
+**It reads game memory? Is that allowed?**
+Elite Dangerous only announces shields online / offline. There is no shield
+percentage in `Status.json`, the Journal, or any Frontier API, so the only
+accurate source is the player ship's `DefenceSystem` component inside
+`EliteDangerous64.exe`. This tool opens the process with `OpenProcess` and uses
+`ReadProcessMemory` only.
+
+- **Read-only:** no memory writes, no code injection, no DLL loading, no input
+  synthesis or automation. It only listens to numbers and speaks / draws.
+- **You fly the ship:** it never controls anything and never touches the
+  network, chat, or other players.
+- **Official data where possible:** ship changes are detected from the game's
+  own `Status.json` and `Journal.*.log`; the memory read is used only for the
+  shield / hull numbers.
+- **Unofficial fan tool:** not affiliated with or endorsed by Frontier
+  Developments. Elite Dangerous is a trademark of Frontier Developments plc.
+  Read-only external readers sit in a long-standing grey area - use your own
+  judgement.
+- **Game updates:** offsets are pinned to the game exe's SHA-256 and unknown
+  builds fail closed (the tool prints the hash and stops), so nothing is ever
+  guessed after a patch.
+- **No network, no telemetry:** open-source TTS models run locally on your CPU.
+
+---
+
+## Configuration (`config.json`)
+
+```json
+{
+  "thresholds": [75, 50, 25, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+  "phrases": {
+    "75": "Shields 75 percent",
+    "50": "Shields 50 percent",
+    "25": "Warning, shields have dropped to 25 percent.",
+    "10": "Warning, shields have dropped to 10 percent.",
+    "5": "Warning, shields have dropped to 5 percent.",
+    "0": "Shields offline. Take evasive maneuvers."
+  },
+  "phrase": "Shields {pct} percent",
+  "recovery_thresholds": [25, 50, 75, 100],
+  "recovery_phrase": "Shields restored to {pct} percent.",
+  "recovery_phrases": {
+    "100": "Shields fully restored."
+  },
+  "rearm_band": 2.0,
+  "confirm_samples": 2,
+  "poll_hz": 20.0,
+  "announce_down": false,
+  "down_phrase": "Shields down",
+  "down_epsilon": 0.5,
+  "fuel_check_interval_s": 0.5,
+  "journal_dir": "",
+  "log_file": "",
+  "tts": {
+    "enabled": true,
+    "engine": "kokoro",
+    "voice": "af_bella",
+    "dir": "tts",
+    "rate": 0,
+    "volume": 100,
+    "drop_stale": true
+  },
+  "display": {
+    "status_line": true,
+    "status_interval_s": 5.0
+  },
+  "hud": {
+    "enabled": true,
+    "anchor": "bottom-left",
+    "margin_x": 118,
+    "margin_y": 300,
+    "scale": 1.0,
+    "opacity": 0.95,
+    "show_hull": true,
+    "toast_seconds": 2.5,
+    "hide_when_unfocused": true
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `thresholds` | Warning percentages (0..99) announced as shields fall, e.g. `[90, 75, 50, 25]`. Sorted/deduped. `0` is the shields-offline trigger. |
+| `phrases` | Optional map `percentage -> spoken line` for warning thresholds. May use `{pct}`. Missing entries use `phrase`. |
+| `phrase` | Fallback warning template; `{pct}` is replaced with the threshold. |
+| `recovery_thresholds` | Percentages (0..100) announced as shields rise while regenerating. `[]` disables recovery callouts. |
+| `recovery_phrases` | Optional map `percentage -> spoken line` for recovery thresholds. Missing entries use `recovery_phrase`. |
+| `recovery_phrase` | Fallback recovery template; `{pct}` is replaced with the threshold. |
+| `rearm_band` | Hysteresis band in percentage points (0..25). Warnings re-arm above `threshold + band`; recovery thresholds re-arm below `threshold - band`. `0` means re-arm immediately on the other side. |
+| `confirm_samples` | Consecutive polls at or beyond a threshold before announcing (1..50). |
+| `poll_hz` | Memory polls per second (1..100; default 20). |
+| `announce_down`, `down_phrase`, `down_epsilon` | Optional legacy "shields down" callout at <= `down_epsilon` percent (off by default; threshold `0` already announces shields offline). |
+| `fuel_check_interval_s` | How often to re-verify the FuelManager slot against live fuel (0.1..10 s). |
+| `journal_dir` | Empty = `%USERPROFILE%\Saved Games\Frontier Developments\Elite Dangerous`. |
+| `log_file` | Empty = no log file; otherwise append console output there. |
+| `tts.enabled` | Master switch for speech. |
+| `tts.engine` | `"kokoro"` (default, open source), `"piper"` (open source alternative) or `"sapi"` (legacy Windows SAPI, opt-in). |
+| `tts.voice` | Kokoro voice name from `tts/kokoro/voices-v1.0.bin`, e.g. `af_bella`; for `"piper"`, the name in `tts/voices/<voice>.onnx`; for `"sapi"`, a substring of a Windows SAPI voice name or empty for default. |
+| `tts.dir` | Folder holding `kokoro/`, `voices/`, `pylibs/`, `cache/` and the `*_worker.py` scripts; relative to the script unless absolute. |
+| `tts.rate` | `-10..10`; for Kokoro maps to speed `1.0 + 0.05*rate` (+2 = 1.10 faster, -2 = 0.90 slower); for Piper to length scale `1.0 - 0.05*rate`. |
+| `tts.volume` | `0..100` output volume multiplier. |
+| `tts.drop_stale` | `true` (default): a newer announcement replaces a queued one that has not started speaking yet, so fast countdowns stay current. `false`: speak every queued line in order. |
+| `display.status_line`, `display.status_interval_s` | Periodic status line (shields, hull, shield MJ, ShieldsUp, fuel, armed warning thresholds, armed recovery thresholds). |
+| `hud.enabled` | Show the on-screen HUD overlay (default `true`; Windows only, Pillow is bundled). |
+| `hud.anchor` | Screen corner: `bottom-left` (default), `top-left`, `bottom-right`, `top-right`. |
+| `hud.margin_x`, `hud.margin_y` | Distance in pixels from the chosen corner (default 118 / 300, which sits above the native shield rings at 1080p-1440p). |
+| `hud.scale` | Size multiplier 0.5..3.0 (default 1.0). |
+| `hud.opacity` | Overall opacity 0.1..1.0 (default 0.95). |
+| `hud.show_hull` | Show the hull bar/percentage row (default `true`). |
+| `hud.toast_seconds` | How long warning/recovery toasts stay on screen (0.5..15 s, default 2.5). |
+| `hud.hide_when_unfocused` | Hide the overlay unless Elite Dangerous is the foreground window (default `true`; set `false` to keep it visible over other windows). |
+
+---
+
+## HUD overlay
+
+When `hud.enabled` is true (the default) the tool draws a small click-through,
+always-on-top panel near the bottom-left of the screen, above the native shield
+rings. It is a separate layered window (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
+WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) rendered with Pillow; it never injects
+into the game, never takes focus and never intercepts clicks.
+
+- **Searching** (game not running / not locked yet): dim panel with
+  `SEARCHING FOR SHIP` and `WAITING for Elite Dangerous`.
+- **Cruising:** big live shield %, current / max MJ, segmented shield bar with
+  tick marks at the major thresholds (75 / 50 / 25 / 10), hull bar, and the
+  `ARMED` / `RESTORE` threshold lists from the state machine.
+- **Warning levels (<= 25% or shields offline):** the panel turns red; the
+  crossed threshold tick lights up red.
+- **Toasts:** every spoken line also appears as a banner above the panel for
+  `toast_seconds` - red for warnings, cyan for recovery - with a progress
+  strip. At 0% the panel turns red and a persistent `SHIELDS OFFLINE` banner
+  stays up while shields are down (if threshold `0` is in `thresholds`, its
+  toast plays first and the banner follows).
+- **Offline / no signal:** `OFFLINE` indicator and `0.0%` when shields are
+  down.
+
+By default (`hud.hide_when_unfocused: true`) the overlay only shows while
+Elite Dangerous is the foreground window and hides as soon as you alt-tab or
+click another window; set it to `false` if you want it to stay visible over
+other apps. The overlay only composites over **Borderless / Windowed** Elite
+Dangerous; exclusive fullscreen bypasses desktop composition, so switch to
+borderless if you don't see it. Try it without launching the game:
+
+```
+python ed_shield_callout.py --hud-preview
+```
+
+Pillow is bundled in `tts/pylibs`; if it is ever unavailable the tool logs a
+warning and keeps running voice-only. `--no-hud` disables the overlay for a
+run.
+
+---
+
+## Speech engine (Kokoro, open source)
+
+Everything lives in `tts/` next to the script:
+
+```
+tts/
+  kokoro_worker.py         persistent Kokoro synthesis worker (loads the model once)
+  piper_worker.py          persistent Piper synthesis worker (alternative engine)
+  pylibs/                  kokoro-onnx 0.6.1, piper-tts 1.9.2, onnxruntime, numpy, Pillow, ...
+  kokoro/
+    kokoro-v1.0.onnx       Kokoro-82M model (~325 MB)
+    voices-v1.0.bin        54 voice embeddings (~28 MB)
+  voices/
+    en_US-ljspeech-high.onnx          Piper alternative voice
+    en_US-ljspeech-high.onnx.json
+```
+
+- **Engine**: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0)
+  via [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT), running
+  fully offline on your CPU. It is installed only into `tts/pylibs` and loaded
+  by the worker process, so your system Python stays clean. Text-to-phoneme
+  conversion uses `phonemizer` + `espeak-ng` (bundled via `espeakng-loader`).
+- **Voice**: `af_bella` - "Bella", US English female, the same voice as the
+  [hexgrad/Kokoro-TTS](https://huggingface.co/spaces/hexgrad/Kokoro-TTS) Space.
+  24 kHz output. `--list-voices` prints all 54 bundled voices grouped by
+  language and gender (`af_*` American female, `bf_*` British female,
+  `ef_*`/`ff_*`/`hf_*`/`if_*`/`jf_*`/`pf_*`/`zf_*` Spanish, French, Hindi,
+  Italian, Japanese, Portuguese and Mandarin, ...), and the voice picker
+  auditions them.
+- **How it runs**: `ed_shield_callout.py` starts one worker process at launch
+  (~1.5-2 s model load). Each announcement is synthesized to a temporary WAV in
+  `%TEMP%\ed_shield_callout_tts` and played via Windows `winsound`, then the
+  temp file is deleted. Announcements are handled on a background thread so
+  memory polling never stalls; synthesis takes roughly 1.5-2 s per sentence on
+  a typical CPU.
+- **Pre-render cache**: every configured callout (warnings + recovery lines) is
+  synthesized once in the background after launch and stored in `tts/cache/`
+  keyed by engine, voice, speed, volume and text. On the first run that takes
+  roughly 30-45 s for the 18 default phrases; after that they are loaded
+  straight from disk and playback starts instantly with no synthesis delay.
+  Live announcements always take priority over background pre-rendering.
+  Deleting `tts/cache/` is safe - it rebuilds itself.
+- **Fast countdowns**: warnings from 10% down to 0% can fire several times per
+  second during a burst. `tts.drop_stale` (default `true`) keeps the speaker
+  current: if a new line arrives while an older one is still waiting to be
+  spoken, the older queued line is dropped (the console still prints it, and
+  the line already playing is never cut off).
+- **Rate**: `tts.rate` maps to Kokoro's `speed` (`1.0 + 0.05*rate`, clamped to
+  `0.6..1.6`).
+
+### Changing the voice
+
+All 54 Kokoro voices are already bundled in `voices-v1.0.bin`; no download
+needed. The easiest way is the **voice picker**:
+
+```bat
+choose_voice.bat
+```
+
+or, from a terminal / the no-console launcher:
+
+```
+python ed_shield_callout.py --pick-voice
+ED-Shield-Callout.exe --pick-voice
+```
+
+The picker groups voices by language and gender, plus any Piper voices you
+have installed. Pick a group number (or type a voice name like `bella` or
+`emma` straight at the main menu), and it speaks real callouts in that voice
+("Shields 75 percent. Shields 50 percent. Warning, shields have dropped to 25
+percent." - or the same line in Spanish/French/Hindi/Italian/Japanese/
+Portuguese/Mandarin for those voices). Controls while auditioning:
+
+| Key | Action |
+|---|---|
+| `Enter` | Save this voice as your voice and exit. |
+| `r` | Replay the current voice. |
+| `n` | Audition the next voice in the group. |
+| a number or name | Jump to that voice and audition it. |
+| `b` | Back to the group list (or back to the menu). |
+| `q` | Quit without saving. |
+
+At the main menu, `p` previews your current voice and `q` quits. Saving writes
+only `tts.voice` and `tts.engine` into `config.json` (every other key and the
+rest of the file's formatting are preserved; a missing config is created from
+the defaults). If you opened the picker from the tray icon, live speech
+switches to the new voice as soon as you save - no restart, and the callout
+cache pre-renders for the new voice in the background. Kokoro voices are
+auditioned in one resident worker (hot-swapped voice style), so browsing is
+fast after the first model load. Audition files go to a temporary subfolder of
+`tts/cache/` that is deleted on exit.
+
+Other ways to pick a voice:
+
+- **One-run override:** `python ed_shield_callout.py --voice emma` (or
+  `--voice bf_emma`, `--voice heart`). Works for live mode, `--test-tts`,
+  `--simulate`, etc. and does not touch `config.json`. If the name belongs to
+  an installed Piper voice, the engine is switched for that run too.
+- **Manually:** run `python ed_shield_callout.py --list-voices`, set
+  `"voice"` (and `"engine"` if needed) in `config.json`, then verify with
+  `--test-tts`.
+
+The G2P language is chosen automatically from the voice prefix (`af_`/`am_` ->
+`en-us`, `bf_`/`bm_` -> `en-gb`, `ef_`/`em_` -> `es`, `ff_` -> `fr-fr`,
+`hf_`/`hm_` -> `hi`, `if_`/`im_` -> `it`, `jf_`/`jm_` -> `ja`, `pf_`/`pm_` ->
+`pt-br`, `zf_`/`zm_` -> `cmn`). Legacy SAPI voices are left out of the picker;
+set `"engine": "sapi"` in `config.json` if you want one.
+
+### Reinstalling Kokoro from scratch (source checkout)
+
+The release zip already contains `tts/pylibs`, `tts/kokoro` and `tts/voices`.
+If you cloned the git repository (which keeps those large binaries out), run
+this once from the repo root to populate them; `piper-tts==1.9.2` is optional
+(only for the Piper alternative) and a 64-bit Python 3.12 is required:
+
+```powershell
+New-Item -ItemType Directory -Force -Path tts\pylibs, tts\kokoro | Out-Null
+python -m pip install --target tts\pylibs kokoro-onnx==0.6.1 pillow
+curl.exe -sSL -o tts\kokoro\kokoro-v1.0.onnx "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
+curl.exe -sSL -o tts\kokoro\voices-v1.0.bin "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
+```
+
+### Alternative: Piper engine (open source)
+
+Set `"engine": "piper"` in `tts` to use the lighter Piper engine instead:
+`"voice"` is a name in `tts/voices` (default `en_US-ljspeech-high`, US English
+female, LJSpeech dataset - public domain). Browse the
+[Piper voices list](https://huggingface.co/rhasspy/piper-voices) and install
+another one with:
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path tts\pylibs)
+python -m piper.download_voices --download-dir tts\voices en_US-amy-medium
+```
+
+Piper loads faster (~1.5 s) and synthesizes faster (~0.8-1.0 s per short line).
+
+### Legacy SAPI engine (optional)
+
+Set `"engine": "sapi"` in `tts` if you ever want Windows SAPI instead; set
+`tts.voice` to a substring of an installed SAPI voice (e.g. `"Zira"`) or `""`
+for the system default. It is not used by default.
+
+---
+
+## Troubleshooting
+
+- **`--test-tts` says Speech FAILED**: run `--list-voices` to confirm the
+  engine's files exist (`tts/kokoro/kokoro-v1.0.onnx` + `voices-v1.0.bin` for
+  `"kokoro"`, or `tts/voices/<voice>.onnx` + `.json` for `"piper"`); check that
+  the chosen `tts.voice` is in the list; check `tts.dir` in `config.json`; make
+  sure Windows has a working audio output device and that the volume isn't
+  muted (`tts.volume`). Check `%TEMP%\ed_shield_callout_tts` can be written.
+  The first Kokoro call after launch takes a couple of seconds; the worker
+  timeout is 90 s for model load.
+- **Live mode says "Waiting for EliteDangerous64.exe to start..."**: launch the
+  game; the tool polls every few seconds. Make sure you run the 64-bit
+  Odyssey client.
+- **Unsupported build**: the message includes the exe SHA-256. Game updates
+  change offsets; a new verified profile is needed (see below). The tool
+  refuses to guess, on purpose.
+- **"Waiting to lock" in live mode or `--once` times out**: run `--diagnose`
+  while loaded in your ship (not the main menu, not on foot). It prints
+  whether the FuelManager/DefenceSystem slabs are readable, how many
+  candidates were found, each candidate's fuel/shield values, and the lock
+  result. Share that output to get it fixed.
+- **HUD overlay not visible**: it only shows while Elite Dangerous is the
+  foreground window (`"hide_when_unfocused": false` pins it over other apps),
+  and it only composites over Borderless / Windowed Elite - exclusive
+  fullscreen bypasses desktop composition. Run `--hud-preview` to test it
+  without the game.
+- **No callouts but status line shows shields**: shields may be above 75%, or
+  the threshold was already crossed before locking / after a ship change. The
+  status line shows `armed: ...` so you can see which thresholds will speak
+  next. Use `--simulate` to verify the state machine independently of the game.
+- **Announcement is cut off when you exit**: `Ctrl+C` / tray **Quit** drains
+  the speech queue for up to 8 seconds on shutdown.
+- **Nothing seems to happen after double-clicking `ED-Shield-Callout.exe`**:
+  that's expected - it has no window. Look for the shield icon in the system
+  tray (click the `^` overflow arrow if Windows hides it), and check
+  `ed_shield_callout.log` next to the script. Add `--log-file my.log` or run
+  `python ed_shield_callout.py --verbose` in a console to watch live output.
+  If Python 3.12 is not found, a message box says so and the details are in
+  `ed_shield_callout_launcher.log`.
+- **"ED Shield Callout is already running"**: live mode is single-instance;
+  use the tray icon of the copy that is already running (test voice / voice
+  picker / log / quit) instead of starting a second copy.
+- **Voice picker: "unknown voice" or "is ambiguous"**: `--voice` accepts a
+  full name (`bf_emma`) or a unique suffix (`emma`). If two languages share a
+  suffix (e.g. `dora` exists as `ef_dora` and `pf_dora`), type the full name
+  with its prefix. Inside the picker, pick by group number instead.
+- **Voice picker says it needs a console**: start it with `choose_voice.bat`,
+  `ED-Shield-Callout.exe --pick-voice`, or from a terminal, not via
+  `pythonw.exe` directly.
+
+---
+
+## Tests (no game required)
+
+```powershell
+python -m unittest -v test_ed_shield_callout.py
+python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
+```
+
+The 77 unit tests cover the Cobra XOR-float decoder, fuel/defence/status
+parsers, the threshold state machine (baseline, confirmation, burst crossing,
+hysteresis, shields-down, per-threshold warning phrases, the 10%..0% countdown
+and the 25%/50%/75%/100% recovery callouts with their own hysteresis), the
+memory reader with a synthetic game memory image (NPC vs player
+disambiguation, moving StatusManager slot, vtable corruption relock, entity
+change relock, sole-candidate fallback, slab size limit, lock-problem log
+throttling), Status.json/journal tailing, config validation (including the
+`hud` block, non-finite number rejection and HUD CLI flags), HUD frame
+rendering and state transitions, TTS engine selection (Kokoro default, Piper
+alternative, SAPI opt-in, rate mapping, voice listing), the voice picker
+(catalog grouping, suffix matching/ambiguity, localized audition lines,
+per-request `voice`/`lang` worker protocol, `--voice` one-run override,
+atomic `config.json` save preserving other keys, scripted picker sessions),
+and the TTS queue (drop-stale replacement, pre-render priority, WAV cache
+reuse, cache key separation by voice/speed).
+
+---
+
+## Game updates (new offset profile)
+
+Offsets are keyed by the SHA-256 of `EliteDangerous64.exe` in
+`BUILD_PROFILES` inside `ed_shield_callout.py`. A game patch changes the exe
+hash and likely pool/vtable/field offsets, so the tool will report the new
+SHA-256 and stop. To add support, obtain the verified offsets for that build
+(e.g. from the EliteDangerousAccess project's verified build profiles) and add
+a `BuildProfile` entry with the new build id, pool RVAs, vtable RVAs and
+StatusManager layout. Verify with `--diagnose` in game.
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 or later**
+(GPL-3.0-or-later) - see [`LICENSE`](LICENSE). The GPL license is required
+because the memory layout is derived from EliteDangerousAccess
+(GPL-3.0-or-later) and the bundled Piper TTS package is GPL-3.0. The launcher
+source (`launcher/EDShieldCalloutLauncher.cs`) and the prebuilt
+`ED-Shield-Callout.exe` are part of the same project and carry the same
+license.
+
+---
+
+## Credits and licenses
+
+- Memory layout and decoding approach derived from
+  [EliteDangerousAccess](https://github.com/EliteDangerousAccess/EliteDangerousAccess)
+  (GPL-3.0-or-later). This tool is an independent read-only implementation.
+- [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad
+  (Apache-2.0) via [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx)
+  (MIT, `kokoro-onnx` 0.6.1); `onnxruntime`, `numpy`, `phonemizer`, and
+  `espeakng-loader`/`espeak-ng` are installed locally under `tts/pylibs` with
+  their own licenses. Voices are the bundled `voices-v1.0.bin` set; `af_bella`
+  is the "Bella" voice from the hexgrad/Kokoro-TTS Space.
+- [Pillow](https://python-pillow.org/) 13.0.0 (MIT-CMU / HPND license) is
+  bundled in `tts/pylibs` for the HUD overlay.
+- [Piper](https://github.com/OHF-Voice/piper1-gpl) TTS (`piper-tts` 1.9.2,
+  GPL-3.0) is kept as an alternative engine. Voice `en_US-ljspeech-high` was
+  trained on the LJSpeech dataset (public domain,
+  https://keithito.com/LJ-Speech-Dataset/); model card:
+  https://huggingface.co/rhasspy/piper-voices/blob/main/en/en_US/ljspeech/high/MODEL_CARD
+- Elite Dangerous is a trademark of Frontier Developments plc. This is an
+  unofficial fan tool, not affiliated with Frontier.

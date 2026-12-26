@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Runtime output
+*.log
+*.tmp
+tts/cache/
+
+# Personal user config (the release zip / voice picker create it; built-in
+# defaults apply when it is absent - see the sample in README.md)
+config.json
+
+# Build output (rebuilt with launcher\build_launcher.bat and by packaging the release zip)
+dist/
+ED-Shield-Callout.exe
+
+# Local-only folders and work files
+for-review/
+voice_samples/
+hud_mockup.html
+hud_mockup.png
+
+# Large bundled binaries: the ready-to-run folder (TTS models + tts/pylibs) is
+# distributed as the GitHub Release zip, not in the git repository.
+tts/pylibs/
+tts/kokoro/kokoro-v1.0.onnx
+tts/kokoro/voices-v1.0.bin
+tts/voices/en_US-ljspeech-high.onnx
