@@ -9,17 +9,21 @@ layer 4 is the real end-to-end check in game.
 python -m unittest -v test_ed_shield_callout.py
 ```
 
-Expected: 86 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
+Expected: 100 tests, `OK`. These cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
 burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
 10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
-hysteresis), the memory reader against a synthetic image of the 4.5.0.2
+hysteresis, plus hull alerts: the 75/50/25/10/5 cascade, burst lowest-only,
+confirmation, hysteresis and repair re-arm, silent/missing-ratio baseline,
+independent shield/hull state, custom phrases/disable and `--simulate-hull`),
+the memory reader against a synthetic image of the 4.5.0.2
 layout (NPC vs player selection, moving status slot, vtable corruption relock,
 entity change relock, sole-candidate fallback, slab size limit, lock-problem
 log throttling), Status.json/journal tailing, config validation (including the
-`hud` block with `position` / `x` / `y`, non-finite number rejection and
-`--hud` / `--no-hud` / `--hud-preview` / `--move-hud` flags), HUD frame
-rendering (normal and move-hint frames) and state transitions, anchored/free
+`hud` block with `position` / `x` / `y`, the hull keys, non-finite number
+rejection and `--hud` / `--no-hud` / `--hud-preview` / `--move-hud` /
+`--simulate-hull` flags), HUD frame
+rendering (normal, hull warning/hot tick and move-hint frames) and state transitions, anchored/free
 HUD position helpers with multi-monitor clamping, HUD position persistence
 (other keys preserved, old configs upgraded, reset to anchor), the move-mode
 API, TTS engine selection (Kokoro default, Piper alternative, SAPI opt-in),
@@ -61,6 +65,28 @@ The full countdown is visible with `--verbose`; useful extra checks:
 sample), and a config with `"recovery_thresholds": []` to confirm recovery
 callouts are silent.
 
+Hull alerts dry run:
+
+```powershell
+python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --no-tts
+```
+
+Expected `>>> SPEAK:` lines exactly:
+
+| step | input | expected |
+|---|---|---|
+| 1 | 100 | `baseline (armed: 75, 50, 25, 10, 5)` |
+| 3 | 74 | `"Hull 75 percent."` |
+| 5 | 49 | `"Hull 50 percent. Retreat recommended."` |
+| 7 | 24 | `"Hull 25 percent."` |
+| 9 | 9 | `"Hull 10 percent."` |
+| 11 | 4 | `"Hull 5 percent."` |
+
+Extra hull checks: `--simulate-hull "100,40*2"` announces only `"Hull 50
+percent. Retreat recommended."` (burst rule); a config with
+`"hull_thresholds": []` prints the `hull callouts are disabled` header and
+stays silent; `"hull_phrase"` / `"hull_phrases"` overrides change the lines.
+
 ## 2b. HUD overlay preview (no game, no audio)
 
 ```powershell
@@ -68,12 +94,16 @@ python ed_shield_callout.py --hud-preview
 ```
 
 A click-through panel appears near the bottom-left for about 13 seconds and
-walks through the demo sequence (100 -> 88 -> 74 -> 62 -> 49 -> 38 -> 24 -> 18
--> 9 -> 4 -> 0 -> 12 -> 25 -> 50 -> 75 -> 100), showing amber cruising,
-red warning toasts, the `SHIELDS OFFLINE` banner at 0%, and cyan recovery
-toasts. It should never steal focus or block clicks. `--hud-preview --no-hud`
-is rejected by design (`--hud-preview` forces the HUD on). In live mode the
-panel shows `SEARCHING FOR SHIP` until the game locks, then live values.
+walks through the demo sequences (shields 100 -> 88 -> 74 -> 62 -> 49 -> 38 ->
+24 -> 18 -> 9 -> 4 -> 0 -> 12 -> 25 -> 50 -> 75 -> 100; hull 100 -> 90 -> 74 ->
+70 -> 50 -> 48 -> 24 -> 22 -> 10 -> 9 -> 5 -> 4 -> 40 -> 80 -> 100), showing
+amber cruising, red shield warning toasts, a red `HULL WARNING` toast at each
+hull level (50% says `HULL 50 PERCENT. RETREAT RECOMMENDED.`) with
+the hull bar turning red and the triggered hull tick lit, the `SHIELDS
+OFFLINE` banner at 0%, and cyan recovery toasts. It should never steal focus
+or block clicks. `--hud-preview --no-hud` is rejected by design
+(`--hud-preview` forces the HUD on). In live mode the panel shows `SEARCHING
+FOR SHIP` until the game locks, then live values.
 
 ## 2c. Moving the HUD (no game)
 
@@ -121,6 +151,7 @@ Live mode (tray icon):
 python ed_shield_callout.py --list-voices
 python ed_shield_callout.py --test-tts
 python ed_shield_callout.py --simulate "100,74*2,24*2,9.5*2,4.5*2,0*2,25*2,100*2" --speak
+python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --speak
 ```
 
 - `--list-voices` should show the Kokoro groups with `af_bella  <- current` in
@@ -130,11 +161,12 @@ python ed_shield_callout.py --simulate "100,74*2,24*2,9.5*2,4.5*2,0*2,25*2,100*2
   speed 1.0 (normal)): "Shields 75 percent. Shields 50 percent. Warning,
   shields have dropped to 25 percent."` then should audibly say that in the
   Bella voice (not Microsoft Zira/David) and print `Speech OK.`
-- `--simulate ... --speak` should speak every `>>> SPEAK:` line in order,
-  including the special warning/recovery phrases, with a short pause between
-  them. The simulation disables drop-stale so no line is skipped; each new
-  phrase takes ~1.5-2 s to synthesize (the first call also pays the model
-  load), and repeated runs reuse `tts/cache/` and start immediately.
+- `--simulate ... --speak` and `--simulate-hull ... --speak` should speak every
+  `>>> SPEAK:` line in order, including the special warning/recovery/hull
+  phrases, with a short pause between them. The simulation disables drop-stale
+  so no line is skipped; each new phrase takes ~1.5-2 s to synthesize (the
+  first call also pays the model load), and repeated runs reuse `tts/cache/`
+  and start immediately.
 
 ## 3b. Voice picker and no-console launcher (audio, no game)
 
@@ -261,12 +293,12 @@ ship at full shields. Expected startup: `Speech ready (Kokoro ...)`,
 `Attached: pid=...`, `Build: 4.5.0.2 ...`, then a status line every 5 s:
 
 ```
-Shields 100.0% | Hull 99.6% | shield 7195 MJ | ShieldsUp=yes | fuel 32.0/0.86 | armed: 75, 50, 25, 10-0 | restore armed: (none)
+Shields 100.0% | Hull 99.6% | shield 7195 MJ | ShieldsUp=yes | fuel 32.0/0.86 | armed: 75, 50, 25, 10-0 | hull armed: 75, 50, 25, 10, 5 | restore armed: (none)
 ```
 
-Nothing is spoken yet. With `--verbose` you also see `Pre-rendering 18 callouts
-in the background (cached in tts/cache)`; after ~30-45 s the first run has all
-18 phrases cached and `tts/cache/` holds that many `.wav` files.
+Nothing is spoken yet. With `--verbose` you also see `Pre-rendering 23 callouts
+in the background (cached in tts/cache)`; after ~40-60 s the first run has all
+23 phrases cached and `tts/cache/` holds that many `.wav` files.
 
 **Test "burst" + re-arm with Silent Running (no combat needed):**
 1. Bind/toggle Silent Running while stationary in normal space. Shields
@@ -302,6 +334,31 @@ level:
 - note on bursts: if one hit jumps across several thresholds, only the lowest
   crossed one speaks (e.g. 12% -> 4% says "Shields 4 percent", skipping the 10
   and 5 special lines). The console still logs the intermediate `armed:` state.
+
+**Test hull alerts with real hull damage:** use a ship with weak shields (or
+let a wanted NPC / wingmate / station shoot past your shields; ramming
+asteroids/station works too, and Silent Running + collision damages hull
+without shields). With hull at 100% and `hull armed: 75, 50, 25, 10, 5`:
+- crossing 75% hull -> **"Hull 75 percent."**; HUD shows a red
+  `HULL WARNING` toast and the 75 tick on the hull bar lights red with the hull
+  bar/percentage red. `hull armed:` loses 75.
+- crossing 50% hull -> **"Hull 50 percent. Retreat recommended."**;
+  the 50 hull tick lights red (not a shield tick).
+- crossing 25% -> **"Hull 25 percent."**, 10% -> **"Hull 10 percent."**,
+  5% -> **"Hull 5 percent."**
+- hovering around 74-77% hull does not repeat 75%; a single poll blip below a
+  hull threshold does not speak (2-poll confirmation).
+- one big hit from 80% straight to 40% announces only **"Hull 50 percent.
+  Retreat recommended."** (lowest crossed).
+- **Repair to re-arm:** at 50% hull, repair past 52% (station repair, AFMU, or
+  respawn) - the red hull highlight clears and 50 re-arms. Take another hit
+  below 50% -> the retreat line speaks again. There are no "hull restored"
+  callouts on the way up.
+- **Silent hull baseline:** start the tool with hull already at ~60%. Status
+  line shows `hull armed: 50, 25, 10, 5` and nothing is spoken for 75%. Later
+  hull damage past 50% speaks normally, and repairing above 77% re-arms 75.
+- **Shield/hull independence:** a shield hit crossing 50% must not consume the
+  hull 50% alert, and a hull hit must not consume a shield threshold.
 
 **Test fast-countdown pacing:** during the damage run, if shields fall several
 percent per second, you may hear a special phrase followed by only the latest

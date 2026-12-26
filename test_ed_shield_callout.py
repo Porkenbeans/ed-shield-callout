@@ -362,6 +362,11 @@ class WarningRecoveryTests(unittest.TestCase):
             "Shields 2 percent",
             "Shields 1 percent",
             "Shields offline. Take evasive maneuvers.",
+            "Hull 75 percent.",
+            "Hull 50 percent. Retreat recommended.",
+            "Hull 25 percent.",
+            "Hull 10 percent.",
+            "Hull 5 percent.",
             "Shields restored to 25 percent.",
             "Shields restored to 50 percent.",
             "Shields restored to 75 percent.",
@@ -467,12 +472,142 @@ class WarningRecoveryTests(unittest.TestCase):
         class _Tracker:
             live_status = None
         st = _default_state()
-        self.feed(st, 100.0)
+        st.baseline(1.0, hull_ratio=1.0)
         sample = esc.ShieldSample(entity=1, slot_addr=2, ratio=1.0, hull_ratio=1.0,
                                   shield_max_mj=100.0, hull_max=100.0, timestamp=0.0)
         line = esc.format_status_line(sample, _Tracker(), st)
         self.assertIn("armed: 75, 50, 25, 10-0", line)
+        self.assertIn("hull armed: 75, 50, 25, 10, 5", line)
         self.assertIn("restore armed: (none)", line)
+
+
+class HullAlertTests(unittest.TestCase):
+    def feed_hull(self, state: esc.ThresholdState, *values: float, count: int = 2) -> list[str]:
+        out: list[str] = []
+        for pct in values:
+            for _ in range(count):
+                out.extend(state.update_hull(pct / 100.0))
+        return out
+
+    def test_hull_defaults_and_armed_text(self) -> None:
+        st = _default_state()
+        self.assertEqual(st.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertEqual(st.hull_phrase_for(75.0), "Hull 75 percent.")
+        self.assertEqual(st.hull_phrase_for(50.0),
+                         "Hull 50 percent. Retreat recommended.")
+        self.assertEqual(st.hull_phrase_for(5.0), "Hull 5 percent.")
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertTrue(st.hull_baselined)
+        self.assertEqual(st.hull_armed_text(), "75, 50, 25, 10, 5")
+
+    def test_hull_downward_cascade(self) -> None:
+        st = _default_state()
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st, 90, 80, 76), [])
+        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
+        self.assertEqual(self.feed_hull(st, 49),
+                         ["Hull 50 percent. Retreat recommended."])
+        self.assertEqual(self.feed_hull(st, 24), ["Hull 25 percent."])
+        self.assertEqual(self.feed_hull(st, 9.5), ["Hull 10 percent."])
+        self.assertEqual(self.feed_hull(st, 4.5), ["Hull 5 percent."])
+        self.assertEqual(self.feed_hull(st, 4.5, 4.5, 4.5), [])
+        self.assertEqual(st.hull_armed_list(), [])
+
+    def test_hull_burst_crosses_several_announces_lowest(self) -> None:
+        st = _default_state()
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st, 49),
+                         ["Hull 50 percent. Retreat recommended."])
+        # 75 and 50 were consumed by the same burst; 25/10/5 remain armed.
+        self.assertEqual(st.hull_armed_list(), [25.0, 10.0, 5.0])
+        self.assertEqual(self.feed_hull(st, 4), ["Hull 5 percent."])
+        self.assertEqual(st.hull_armed_list(), [])
+
+    def test_hull_single_sample_flicker_ignored(self) -> None:
+        st = _default_state()
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st, 74, count=1), [])
+        self.assertEqual(self.feed_hull(st, 80, count=1), [])  # back up; pending reset
+        self.assertEqual(self.feed_hull(st, 74, count=1), [])
+        self.assertEqual(self.feed_hull(st, 74, count=1), ["Hull 75 percent."])
+
+    def test_hull_hysteresis_and_repair_rearm(self) -> None:
+        st = _default_state()
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
+        # Bouncing around 75 inside the 2-point band does not repeat the callout.
+        self.assertEqual(self.feed_hull(st, 76, 75, 76, 74), [])
+        # Exactly 77.0 is not above 75 + 2; only a repair past the band re-arms.
+        self.assertEqual(self.feed_hull(st, 77), [])
+        self.assertEqual(self.feed_hull(st, 74), [])
+        self.assertEqual(self.feed_hull(st, 77.5), [])
+        self.assertIn(75.0, st.hull_armed_list())
+        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
+
+    def test_hull_baseline_mid_fight_is_silent(self) -> None:
+        st = _default_state()
+        st.baseline(1.0, hull_ratio=0.6)
+        self.assertEqual(st.hull_armed_list(), [50.0, 25.0, 10.0, 5.0])
+        self.assertEqual(st.hull_armed_text(), "50, 25, 10, 5")
+        self.assertEqual(self.feed_hull(st, 60, 70, 76), [])
+        self.assertEqual(self.feed_hull(st, 49),
+                         ["Hull 50 percent. Retreat recommended."])
+
+    def test_hull_missing_ratio_baselines_on_first_valid_value(self) -> None:
+        st = _default_state()
+        st.baseline(1.0)  # hull unreadable at lock time
+        self.assertFalse(st.hull_baselined)
+        self.assertEqual(st.update_hull(None), [])
+        self.assertFalse(st.hull_baselined)
+        self.assertEqual(st.update_hull(0.6), [])  # silent hull baseline
+        self.assertTrue(st.hull_baselined)
+        self.assertEqual(st.hull_armed_list(), [50.0, 25.0, 10.0, 5.0])
+        self.assertEqual(st.update_hull(None), [])
+        self.assertEqual(self.feed_hull(st, 49),
+                         ["Hull 50 percent. Retreat recommended."])
+        # reset() clears the hull baseline too (game exit / relock)
+        st.reset()
+        self.assertFalse(st.hull_baselined)
+        self.assertEqual(st.hull_armed_list(), [])
+
+    def test_hull_and_shields_are_independent(self) -> None:
+        st = _default_state()
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
+        self.assertEqual(st.armed_list(), list(st.thresholds))  # shields untouched
+        self.assertTrue(st.baselined)
+        out: list[str] = []
+        for _ in range(2):
+            out.extend(st.update(0.74))
+        self.assertEqual(out, ["Shields 75 percent"])
+        self.assertEqual(st.hull_armed_list(), [50.0, 25.0, 10.0, 5.0])  # hull untouched
+
+    def test_hull_custom_phrases_and_disable(self) -> None:
+        st = _default_state(hull_thresholds=[60, 25], hull_phrase="Hull integrity {pct} percent",
+                            hull_phrases={"25": "Critical hull damage at {pct} percent."})
+        self.assertEqual(st.hull_thresholds, (60.0, 25.0))
+        self.assertEqual(st.hull_phrase_for(60.0), "Hull integrity 60 percent")
+        self.assertEqual(st.hull_phrase_for(25.0), "Critical hull damage at 25 percent.")
+        st.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st, 59), ["Hull integrity 60 percent"])
+        self.assertEqual(self.feed_hull(st, 24), ["Critical hull damage at 25 percent."])
+        off = _default_state(hull_thresholds=[])
+        off.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(off, 74, 49, 24, 4), [])
+        self.assertFalse(any(p.startswith("Hull ") for p in off.all_phrases()))
+        # shield-plus-hull phrases are pre-rendered; burst at 100->40 announces 50 only
+        st2 = _default_state(hull_thresholds=[95, 50, 25])
+        st2.baseline(1.0, hull_ratio=1.0)
+        self.assertEqual(self.feed_hull(st2, 40),
+                         ["Hull 50 percent. Retreat recommended."])
+
+    def test_hull_phrase_threshold_helper(self) -> None:
+        st = _default_state()
+        self.assertEqual(esc._hull_phrase_threshold(
+            st, "Hull 50 percent. Retreat recommended."), 50.0)
+        self.assertEqual(esc._hull_phrase_threshold(st, "Hull 75 percent."), 75.0)
+        self.assertIsNone(esc._hull_phrase_threshold(st, "Shields 75 percent"))
+        self.assertIsNone(esc._hull_phrase_threshold(st, "nope"))
 
 
 class MemoryReaderTests(unittest.TestCase):
@@ -739,6 +874,10 @@ class ConfigAndCliTests(unittest.TestCase):
         self.assertEqual(cfg.phrases[5.0], "Warning, shields have dropped to 5 percent.")
         self.assertEqual(cfg.phrases[0.0], "Shields offline. Take evasive maneuvers.")
         self.assertEqual(cfg.recovery_phrases[100.0], "Shields fully restored.")
+        self.assertEqual(cfg.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertEqual(cfg.hull_phrase, "Hull {pct} percent.")
+        self.assertEqual(cfg.hull_phrases[50.0],
+                         "Hull 50 percent. Retreat recommended.")
         self.assertEqual(cfg.confirm_samples, 2)
         self.assertTrue(cfg.tts_enabled)
         self.assertTrue(cfg.tts_drop_stale)
@@ -759,6 +898,25 @@ class ConfigAndCliTests(unittest.TestCase):
         cfg = esc.validate_config(raw)
         self.assertEqual(cfg.recovery_thresholds, ())
 
+    def test_hull_config_sorted_and_empty(self) -> None:
+        raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
+        raw["hull_thresholds"] = [50, 80, 50, 25.5]
+        raw["hull_phrases"] = {"50": "Half hull!"}
+        cfg = esc.validate_config(raw)
+        self.assertEqual(cfg.hull_thresholds, (80.0, 50.0, 25.5))
+        self.assertEqual(cfg.hull_phrases, {50.0: "Half hull!"})
+        raw["hull_thresholds"] = []
+        cfg = esc.validate_config(raw)
+        self.assertEqual(cfg.hull_thresholds, ())
+        # old configs without hull keys merge onto the built-in hull defaults
+        raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
+        for key in ("hull_thresholds", "hull_phrase", "hull_phrases"):
+            del raw[key]
+        merged = esc._deep_merge(json.loads(json.dumps(esc.DEFAULT_CONFIG)), raw)
+        cfg = esc.validate_config(merged)
+        self.assertEqual(cfg.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertEqual(esc.make_state(cfg).hull_armed_text(), "(none)")
+
     def test_invalid_configs_rejected(self) -> None:
         for mutate in (
             lambda r: r.__setitem__("thresholds", []),
@@ -777,6 +935,17 @@ class ConfigAndCliTests(unittest.TestCase):
             lambda r: r.__setitem__("phrases", {"25": ""}),
             lambda r: r.__setitem__("phrases", {"101": "x"}),
             lambda r: r.__setitem__("phrases", {"25": "{nope}"}),
+            lambda r: r.__setitem__("hull_thresholds", "75"),
+            lambda r: r.__setitem__("hull_thresholds", [100]),
+            lambda r: r.__setitem__("hull_thresholds", [-1]),
+            lambda r: r.__setitem__("hull_thresholds", [True]),
+            lambda r: r.__setitem__("hull_phrase", ""),
+            lambda r: r.__setitem__("hull_phrase", "{nope}"),
+            lambda r: r.__setitem__("hull_phrases", "x"),
+            lambda r: r.__setitem__("hull_phrases", {"abc": "x"}),
+            lambda r: r.__setitem__("hull_phrases", {"25": ""}),
+            lambda r: r.__setitem__("hull_phrases", {"101": "x"}),
+            lambda r: r.__setitem__("hull_phrases", {"25": "{nope}"}),
         ):
             raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
             mutate(raw)
@@ -838,6 +1007,60 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertIn('SPEAK: "Shields restored to 50 percent."', out)
             self.assertIn('SPEAK: "Shields restored to 75 percent."', out)
             self.assertIn('SPEAK: "Shields fully restored."', out)
+
+    def test_simulate_hull_cli_runs_without_game(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "defaults.json"
+            cfg_path.write_text(json.dumps(esc.DEFAULT_CONFIG), encoding="utf-8")
+            common = ["--config", str(cfg_path), "--no-tts"]
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = esc.main(["--simulate-hull", "100,74*2,49*2,24*2,9*2,4*2", *common])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("hull simulation", out)
+            self.assertIn("baseline (armed: 75, 50, 25, 10, 5)", out)
+            self.assertIn('SPEAK: "Hull 75 percent."', out)
+            self.assertIn('SPEAK: "Hull 50 percent. Retreat recommended."', out)
+            self.assertIn('SPEAK: "Hull 25 percent."', out)
+            self.assertIn('SPEAK: "Hull 10 percent."', out)
+            self.assertIn('SPEAK: "Hull 5 percent."', out)
+            self.assertNotIn("Shields", out)
+
+            # hull burst: only the lowest crossed hull threshold is announced
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = esc.main(["--simulate-hull", "100,40*2", *common])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn('SPEAK: "Hull 50 percent. Retreat recommended."', out)
+            self.assertNotIn("Hull 75 percent.", out)
+
+            # hull alerts disabled in config: silent, baseline still works
+            raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
+            raw["hull_thresholds"] = []
+            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = esc.main(["--simulate-hull", "100,40*2,4*2", *common])
+            self.assertEqual(rc, 0)
+            self.assertIn("hull callouts are disabled", buf.getvalue())
+            self.assertNotIn("SPEAK:", buf.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = esc.main(["--simulate-hull", "120", *common])
+            self.assertEqual(rc, 2)
+            self.assertIn("Simulation error", err.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = esc.main(["--simulate", "100,74*2", "--simulate-hull", "100,74*2", *common])
+            self.assertEqual(rc, 2)
+            self.assertIn("not both", err.getvalue())
 
     def test_config_file_loading(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1667,6 +1890,77 @@ class HudTests(unittest.TestCase):
                                 move_hint=True, scale=1.5)
         self.assertEqual(scaled.size, (int(round(esc.HUD_W * 1.5)),
                                        int(round(normal.size[1] * 1.5))))
+
+    @unittest.skipUnless(esc._PIL_AVAILABLE, "Pillow not installed")
+    def test_render_hud_hull_warning(self) -> None:
+        now = 1000.0
+        hull_ticks = (75.0, 50.0, 25.0, 10.0, 5.0)
+        base = esc.HudSnapshot(mode="live", ratio=0.5, hull_ratio=0.24, shield_max_mj=7195.0,
+                               ticks=(75.0, 50.0, 25.0, 10.0), hull_thresholds=hull_ticks)
+        frame = esc.render_hud(base, now, show_hull=True, toast_seconds=2.5, opacity=1.0)
+        self.assertEqual(frame.size, (esc.HUD_W, esc.HUD_TOAST_H + esc.HUD_GAP + esc.HUD_PANEL_H_HULL))
+        py = esc.HUD_TOAST_H + esc.HUD_GAP
+        hy = py + 172
+        tx25 = 78 + 1 + int((372 - 78 - 2) * 0.25)
+        self.assertEqual(frame.getpixel((88, hy + 4)), (255, 150, 60, 235))
+        # non-hot hull tick only spans the 8 px bar; nothing red above it
+        self.assertFalse(any(frame.getpixel((x, hy - 2))[:3] == esc.HUD_RED
+                             for x in (tx25 - 1, tx25, tx25 + 1)))
+        hot = esc.HudSnapshot(mode="live", ratio=0.5, hull_ratio=0.24, shield_max_mj=7195.0,
+                              ticks=(75.0, 50.0, 25.0, 10.0), hull_thresholds=hull_ticks,
+                              hull_hot=25.0)
+        hot_frame = esc.render_hud(hot, now, show_hull=True, toast_seconds=2.5, opacity=1.0)
+        self.assertNotEqual(hot_frame.tobytes(), frame.tobytes())
+        # hot tick extends past the bar in HUD_RED and the bar fill turns red
+        self.assertTrue(any(hot_frame.getpixel((x, hy - 2))[:3] == esc.HUD_RED
+                            for x in (tx25 - 1, tx25, tx25 + 1)))
+        self.assertEqual(hot_frame.getpixel((88, hy + 4)), (255, 90, 60, 235))
+
+        hull_toast = esc.HudSnapshot(mode="live", ratio=0.5, hull_ratio=0.49, shield_max_mj=7195.0,
+                                     toast_text="Hull 50 percent. Retreat recommended.",
+                                     toast_kind="hull", toast_until=now + 2.0,
+                                     ticks=(75.0, 50.0, 25.0, 10.0), hull_thresholds=hull_ticks)
+        shield_toast = esc.replace(hull_toast, toast_text="Shields 50 percent",
+                                   toast_kind="warning")
+        hull_frame = esc.render_hud(hull_toast, now, show_hull=True, toast_seconds=2.5)
+        shield_frame = esc.render_hud(shield_toast, now, show_hull=True, toast_seconds=2.5)
+        self.assertGreater(hull_frame.getpixel((220, 30))[3], 100)   # toast visible
+        self.assertNotEqual(hull_frame.crop((0, 0, esc.HUD_W, esc.HUD_TOAST_H)).tobytes(),
+                            shield_frame.crop((0, 0, esc.HUD_W, esc.HUD_TOAST_H)).tobytes())
+        # toast expiry removes the hull banner like any other toast
+        expired = esc.replace(hull_toast, toast_until=now - 0.1)
+        self.assertEqual(esc.render_hud(expired, now, show_hull=True,
+                                        toast_seconds=2.5).getpixel((5, 5))[3], 0)
+
+    def test_hud_overlay_hull_state(self) -> None:
+        cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
+        state = esc.make_state(cfg)
+        state.baseline(1.0, hull_ratio=1.0)
+        hud = esc.HudOverlay(cfg)
+        snap = hud._snapshot()
+        self.assertEqual(snap.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertIsNone(snap.hull_hot)
+        sample = esc.ShieldSample(ratio=1.0, hull_ratio=0.49, shield_max_mj=7195.0,
+                                  hull_max=1000.0, entity=1, slot_addr=2, timestamp=time.time())
+        hud.update(sample, state, None)
+        self.assertIsNone(hud._snapshot().hull_hot)
+        hud.toast("Hull 50 percent. Retreat recommended.", "hull",
+                  hull_threshold=50.0)
+        snap = hud._snapshot()
+        self.assertEqual(snap.hull_hot, 50.0)
+        self.assertIsNone(snap.hot_threshold)  # hull toast never lights a shield tick
+        self.assertEqual(snap.toast_kind, "hull")
+        # repair inside the 2-point band keeps the highlight; past 52 clears it
+        for hull_ratio, want in ((0.515, 50.0), (0.53, None)):
+            sample = esc.replace(sample, hull_ratio=hull_ratio)
+            hud.update(sample, state, None)
+            self.assertEqual(hud._snapshot().hull_hot, want)
+        hud.toast("Hull 25 percent.", "hull", hull_threshold=25.0)
+        self.assertEqual(hud._snapshot().hull_hot, 25.0)
+        hud.set_searching()
+        snap = hud._snapshot()
+        self.assertIsNone(snap.hull_hot)
+        self.assertEqual(snap.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
 
     def test_hud_overlay_state_transitions(self) -> None:
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))

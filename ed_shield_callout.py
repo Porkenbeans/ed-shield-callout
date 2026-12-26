@@ -11,8 +11,9 @@ This tool attaches to ``EliteDangerous64.exe`` with ``OpenProcess`` /
 ``ReadProcessMemory`` (no injection, no writes), locates the player's
 ``DefenceSystem`` through Cobra's 1-hop ``.data`` component pool, and
 announces warnings as shields drop ("shields have dropped to 25%" / "10%",
-countdown every percent down to 0% "shields offline, take evasive maneuvers") plus
-recovery callouts as shields regenerate (25%, 50%, 75%, 100%). An optional
+countdown every percent down to 0% "shields offline, take evasive maneuvers"),
+recovery callouts as shields regenerate (25%, 50%, 75%, 100%), and hull
+alerts as hull drops (75%, 50% "retreat recommended", 25%, 10%, 5%). An optional
 click-through HUD overlay (``hud.enabled`` in config.json, or ``--hud``) mirrors
 the same state on screen: live shield %, MJ, hull, armed thresholds and toasts.
 
@@ -25,6 +26,7 @@ Usage:
     python ed_shield_callout.py --diagnose      one-shot diagnostic dump
     python ed_shield_callout.py --once          print one locked shield reading
     python ed_shield_callout.py --simulate 100,90,74*3,49*2,24*2
+    python ed_shield_callout.py --simulate-hull 100,74*2,49*2,24*2,9*2,4*2
     python ed_shield_callout.py --test-tts      speak a test line through Kokoro/Piper and exit
     python ed_shield_callout.py --list-voices   list available Kokoro and Piper voices
     python ed_shield_callout.py --pick-voice    audition voices and save your favourite
@@ -58,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
 APP_LICENSE = "GPL-3.0-or-later"
 APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
@@ -957,6 +959,14 @@ class ThresholdState:
 
     Phrases come from ``phrases[threshold]`` when present, otherwise
     ``phrase.format(pct=...)``; same for ``recovery_phrases`` / ``recovery_phrase``.
+
+    Hull alerts (``hull_thresholds``, off unless configured) are a separate
+    downward-only stream fed by :meth:`update_hull`: same confirmation,
+    lowest-crossed-on-a-burst rule and ``rearm_band`` hysteresis (re-armed
+    once hull is repaired above ``threshold + rearm_band``). Phrases come from
+    ``hull_phrases[threshold]`` / ``hull_phrase``. Hull and shields keep
+    independent armed state, so a shield hit never consumes a hull alert and
+    vice versa.
     """
 
     def __init__(self, thresholds: tuple[float, ...] = (75.0, 50.0, 25.0), *,
@@ -967,7 +977,10 @@ class ThresholdState:
                  recovery_phrase: str = "Shields restored to {pct} percent",
                  recovery_phrases: dict[float, str] | None = None,
                  announce_down: bool = False, down_phrase: str = "Shields down",
-                 down_epsilon: float = 0.5):
+                 down_epsilon: float = 0.5,
+                 hull_thresholds: tuple[float, ...] = (),
+                 hull_phrase: str = "Hull {pct} percent.",
+                 hull_phrases: dict[float, str] | None = None):
         if not thresholds:
             raise ValueError("at least one threshold is required")
         self.thresholds = tuple(sorted({round(float(t), 2) for t in thresholds}, reverse=True))
@@ -987,12 +1000,22 @@ class ThresholdState:
         self.announce_down = bool(announce_down)
         self.down_phrase = down_phrase
         self.down_epsilon = float(down_epsilon)
+        self.hull_thresholds = tuple(sorted(
+            {round(float(t), 2) for t in hull_thresholds}, reverse=True
+        ))
+        self.hull_phrase = hull_phrase
+        self.hull_phrases: dict[float, str] = {
+            round(float(k), 2): str(v) for k, v in (hull_phrases or {}).items()
+        }
         self.armed: dict[float, bool] = {}
         self.pending: dict[float, int] = {}
         self.rec_armed: dict[float, bool] = {}
         self.rec_pending: dict[float, int] = {}
         self.armed_down = False
         self.pending_down = 0
+        self.hull_armed: dict[float, bool] = {}
+        self.hull_pending: dict[float, int] = {}
+        self.hull_baselined = False
         self.baselined = False
         self.reset()
 
@@ -1003,6 +1026,9 @@ class ThresholdState:
         self.rec_pending = {r: 0 for r in self.recovery_thresholds}
         self.armed_down = False
         self.pending_down = 0
+        self.hull_armed = {t: False for t in self.hull_thresholds}
+        self.hull_pending = {t: 0 for t in self.hull_thresholds}
+        self.hull_baselined = False
         self.baselined = False
 
     # -- phrase lookup --------------------------------------------------------
@@ -1020,12 +1046,24 @@ class ThresholdState:
             text = self.recovery_phrase
         return text.format(pct=fmt_pct(r))
 
+    def hull_phrase_for(self, threshold: float) -> str:
+        t = round(float(threshold), 2)
+        text = self.hull_phrases.get(t)
+        if text is None:
+            text = self.hull_phrase
+        return text.format(pct=fmt_pct(t))
+
     def all_phrases(self) -> list[str]:
         """Every static phrase this state can announce (for pre-rendering)."""
         out: list[str] = []
         seen: set[str] = set()
         for t in self.thresholds:
             p = self.phrase_for(t)
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+        for t in self.hull_thresholds:
+            p = self.hull_phrase_for(t)
             if p not in seen:
                 seen.add(p)
                 out.append(p)
@@ -1039,8 +1077,8 @@ class ThresholdState:
             out.append(self.down_phrase)
         return out
 
-    def baseline(self, ratio: float) -> None:
-        """Set initial state from the current ratio without announcing anything."""
+    def baseline(self, ratio: float, hull_ratio: float | None = None) -> None:
+        """Set initial state from the current ratios without announcing anything."""
         pct = max(0.0, min(100.0, ratio * 100.0))
         for t in self.thresholds:
             self.armed[t] = pct > t
@@ -1050,7 +1088,21 @@ class ThresholdState:
             self.rec_pending[r] = 0
         self.armed_down = pct > self.down_epsilon
         self.pending_down = 0
+        self.baseline_hull(hull_ratio)
         self.baselined = True
+
+    def baseline_hull(self, hull_ratio: float | None) -> None:
+        """Silently set the hull armed state (``None`` leaves it un-baselined)."""
+        if hull_ratio is None:
+            self.hull_armed = {t: False for t in self.hull_thresholds}
+            self.hull_pending = {t: 0 for t in self.hull_thresholds}
+            self.hull_baselined = False
+            return
+        hpct = max(0.0, min(100.0, hull_ratio * 100.0))
+        for t in self.hull_thresholds:
+            self.hull_armed[t] = hpct > t
+            self.hull_pending[t] = 0
+        self.hull_baselined = True
 
     def armed_list(self) -> list[float]:
         return [t for t in self.thresholds if self.armed.get(t)]
@@ -1058,11 +1110,17 @@ class ThresholdState:
     def recovery_armed_list(self) -> list[float]:
         return [r for r in self.recovery_thresholds if self.rec_armed.get(r)]
 
+    def hull_armed_list(self) -> list[float]:
+        return [t for t in self.hull_thresholds if self.hull_armed.get(t)]
+
     def armed_text(self) -> str:
         return _compact_thresholds(self.armed_list())
 
     def recovery_armed_text(self) -> str:
         return _compact_thresholds(self.recovery_armed_list())
+
+    def hull_armed_text(self) -> str:
+        return _compact_thresholds(self.hull_armed_list())
 
     @staticmethod
     def _recovery_reached(pct: float, r: float) -> bool:
@@ -1126,6 +1184,34 @@ class ThresholdState:
                 if pct > self.down_epsilon + max(self.rearm_band, 1.0):
                     self.armed_down = True
         return spoken
+
+    def update_hull(self, ratio: float | None) -> list[str]:
+        """Feed one hull ratio (0..1). Returns hull warning phrases to speak.
+
+        ``None`` (hull unreadable on this poll) is ignored. The first valid
+        hull value seen while un-baselined only sets the baseline silently."""
+        if not self.hull_thresholds or ratio is None:
+            return []
+        if not self.hull_baselined:
+            self.baseline_hull(ratio)
+            return []
+        pct = max(0.0, min(100.0, ratio * 100.0))
+        crossed: list[float] = []
+        for t in self.hull_thresholds:
+            if pct > t + self.rearm_band:
+                self.hull_armed[t] = True
+                self.hull_pending[t] = 0
+            elif self.hull_armed[t] and pct <= t:
+                self.hull_pending[t] += 1
+                if self.hull_pending[t] >= self.confirm_samples:
+                    crossed.append(t)
+                    self.hull_armed[t] = False
+                    self.hull_pending[t] = 0
+            else:
+                self.hull_pending[t] = 0
+        if not crossed:
+            return []
+        return [self.hull_phrase_for(min(crossed))]
 
 
 # ---------------------------------------------------------------------------
@@ -1207,9 +1293,10 @@ class Console:
     def error(self, msg: str) -> None:
         self._write(f"[{self._stamp()}] ERROR: {msg}", show=True)
 
-    def announce(self, text: str, ratio: float, extra: str = "") -> None:
+    def announce(self, text: str, ratio: float, extra: str = "",
+                 label: str = "shields") -> None:
         suffix = f"  [{extra}]" if extra else ""
-        self._write(f"[{self._stamp()}] >>> {text}   (shields {ratio * 100:.1f}%){suffix}", show=True)
+        self._write(f"[{self._stamp()}] >>> {text}   ({label} {ratio * 100:.1f}%){suffix}", show=True)
 
     def raw(self, text: str) -> None:
         self._write(text, show=True)
@@ -2537,11 +2624,13 @@ class HudSnapshot:
     warning: bool = False
     offline: bool = False
     toast_text: str = ""
-    toast_kind: str = ""             # "warning" | "recovery"
+    toast_kind: str = ""             # "warning" | "recovery" | "hull"
     toast_started: float = 0.0
     toast_until: float = 0.0
     hot_threshold: float | None = None
     ticks: tuple[float, ...] = ()
+    hull_thresholds: tuple[float, ...] = ()
+    hull_hot: float | None = None
 
 
 def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds: float,
@@ -2565,6 +2654,9 @@ def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds:
             if kind == "recovery":
                 accent, text_col, bg = HUD_CYAN, HUD_CYAN_TEXT, (14, 30, 38, 200)
                 sub = "SHIELD RECOVERY"
+            elif kind == "hull":
+                accent, text_col, bg = HUD_RED, HUD_RED_TEXT, (46, 10, 7, 200)
+                sub = "HULL WARNING"
             else:
                 accent, text_col, bg = HUD_RED, HUD_RED_TEXT, (46, 10, 7, 200)
                 sub = "SHIELD WARNING"
@@ -2699,16 +2791,26 @@ def render_hud(snap: HudSnapshot, now: float, *, show_hull: bool, toast_seconds:
         hy = py + 172
         _text_tracked(draw, (22, hy + 9), "HULL", _hud_font("bold", 11), label_col, 3.0)
         hx0, hx1 = 78, 372
+        hull_hot = snap.hull_hot
         draw.rounded_rectangle((hx0, hy, hx1, hy + 8), radius=2, fill=(0, 0, 0, 140),
                                outline=(*accent, 110), width=1)
         if not searching and snap.hull_ratio is not None:
             hw = int((hx1 - hx0 - 2) * max(0.0, min(1.0, snap.hull_ratio)))
             if hw > 0:
+                hull_fill = (*HUD_RED, 235) if hull_hot is not None else (255, 150, 60, 235)
                 draw.rounded_rectangle((hx0 + 1, hy + 1, hx0 + 1 + hw, hy + 7), radius=1,
-                                       fill=(255, 150, 60, 235))
+                                       fill=hull_fill)
+        for t in snap.hull_thresholds:
+            if 0.0 <= t <= 100.0:
+                tx = hx0 + 1 + int((hx1 - hx0 - 2) * (t / 100.0))
+                if hull_hot is not None and abs(t - hull_hot) < 1e-6:
+                    draw.line((tx, hy - 3, tx, hy + 11), fill=(*HUD_RED, 255), width=2)
+                else:
+                    draw.line((tx, hy, tx, hy + 8), fill=(255, 225, 190, 130), width=1)
         hull_txt = "—" if (searching or snap.hull_ratio is None) else f"{snap.hull_ratio * 100:.0f}%"
+        hull_txt_col = HUD_RED_TEXT if hull_hot is not None else main_col
         draw.text((HUD_W - 22, hy + 9), hull_txt, font=_hud_font("bold", 14),
-                  fill=main_col, anchor="rs")
+                  fill=hull_txt_col, anchor="rs")
         sep_y = py + 192
     else:
         sep_y = py + 166
@@ -3291,7 +3393,7 @@ class HudOverlay:
         ticks = tuple(t for t in cfg.thresholds if t >= 10.0)
         if not ticks:
             ticks = tuple(cfg.thresholds[:4])
-        self._state = HudSnapshot(ticks=ticks)
+        self._state = HudSnapshot(ticks=ticks, hull_thresholds=tuple(cfg.hull_thresholds))
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -3353,6 +3455,10 @@ class HudOverlay:
             s.mode = "live"
             s.ratio = sample.ratio
             s.hull_ratio = sample.hull_ratio
+            s.hull_thresholds = state.hull_thresholds
+            if (s.hull_hot is not None and sample.hull_ratio is not None
+                    and sample.hull_ratio * 100.0 > s.hull_hot + state.rearm_band):
+                s.hull_hot = None
             s.shield_max_mj = sample.shield_max_mj
             s.shields_up = shields_up
             s.armed_text = state.armed_text()
@@ -3360,7 +3466,8 @@ class HudOverlay:
             s.warning = pct <= 25.0
             s.offline = offline
 
-    def toast(self, text: str, kind: str, threshold: float | None = None) -> None:
+    def toast(self, text: str, kind: str, threshold: float | None = None,
+              hull_threshold: float | None = None) -> None:
         now = time.monotonic()
         with self._lock:
             s = self._state
@@ -3370,6 +3477,8 @@ class HudOverlay:
             s.toast_until = now + self._toast_seconds
             if threshold is not None:
                 s.hot_threshold = threshold
+            if hull_threshold is not None:
+                s.hull_hot = hull_threshold
 
     def set_searching(self) -> None:
         with self._lock:
@@ -3387,6 +3496,7 @@ class HudOverlay:
             s.restore_text = ""
             s.toast_text = ""
             s.hot_threshold = None
+            s.hull_hot = None
 
     def set_game_pid(self, pid: int | None) -> None:
         self._game_pid = pid
@@ -3436,6 +3546,7 @@ class HudOverlay:
                 warning=s.warning, offline=s.offline, toast_text=s.toast_text,
                 toast_kind=s.toast_kind, toast_started=s.toast_started,
                 toast_until=s.toast_until, hot_threshold=s.hot_threshold, ticks=s.ticks,
+                hull_thresholds=s.hull_thresholds, hull_hot=s.hull_hot,
             )
 
     def _thread_main(self) -> None:
@@ -3482,7 +3593,7 @@ class HudOverlay:
                     key = (snap.mode, round(snap.ratio, 4), snap.hull_ratio, snap.shield_max_mj,
                            snap.shields_up, snap.armed_text, snap.restore_text, snap.warning,
                            snap.offline, snap.toast_text, snap.toast_kind, toast_active,
-                           progress, snap.hot_threshold, self._move_mode,
+                           progress, snap.hot_threshold, snap.hull_hot, self._move_mode,
                            self._x, self._y)
                     if key != last_key:
                         img = render_hud(snap, now, show_hull=self._show_hull,
@@ -3712,6 +3823,14 @@ def _phrase_threshold(state: ThresholdState, phrase: str, recovery: bool) -> flo
     return None
 
 
+def _hull_phrase_threshold(state: ThresholdState, phrase: str) -> float | None:
+    """Find which hull threshold produced a phrase (for the HUD hull tick highlight)."""
+    for t in sorted(state.hull_thresholds):
+        if state.hull_phrase_for(t) == phrase:
+            return t
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -3731,6 +3850,11 @@ DEFAULT_RECOVERY_THRESHOLDS: tuple[float, ...] = (25.0, 50.0, 75.0, 100.0)
 DEFAULT_RECOVERY_PHRASES: dict[str, str] = {
     "100": "Shields fully restored.",
 }
+DEFAULT_HULL_THRESHOLDS: tuple[float, ...] = (75.0, 50.0, 25.0, 10.0, 5.0)
+DEFAULT_HULL_PHRASE = "Hull {pct} percent."
+DEFAULT_HULL_PHRASES: dict[str, str] = {
+    "50": "Hull 50 percent. Retreat recommended.",
+}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "thresholds": list(DEFAULT_THRESHOLDS),
@@ -3745,6 +3869,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "announce_down": False,
     "down_phrase": "Shields down",
     "down_epsilon": 0.5,
+    "hull_thresholds": list(DEFAULT_HULL_THRESHOLDS),
+    "hull_phrase": DEFAULT_HULL_PHRASE,
+    "hull_phrases": dict(DEFAULT_HULL_PHRASES),
     "fuel_check_interval_s": 0.5,
     "journal_dir": "",
     "log_file": "",
@@ -3793,6 +3920,9 @@ class AppConfig:
     announce_down: bool
     down_phrase: str
     down_epsilon: float
+    hull_thresholds: tuple[float, ...]
+    hull_phrase: str
+    hull_phrases: dict[float, str]
     fuel_check_interval_s: float
     journal_dir: Path | None
     log_file: Path | None
@@ -3907,7 +4037,7 @@ def _parse_phrase_map(raw: Any, key: str) -> dict[float, str]:
         return {}
     if not isinstance(raw, dict):
         raise ConfigError(f"'{key}' must be an object mapping percentage -> phrase, "
-                          "e.g. {\"25\": \"Warning, shields have dropped to 25 percent.\"}")
+                          'e.g. {"25": "Custom line for 25 percent"}')
     out: dict[float, str] = {}
     for k, v in raw.items():
         try:
@@ -3934,6 +4064,9 @@ def validate_config(raw: dict[str, Any]) -> AppConfig:
                                                   "recovery_thresholds", 0.0, 100.0,
                                                   allow_empty=True)
     recovery_phrases = _parse_phrase_map(raw.get("recovery_phrases"), "recovery_phrases")
+    hull_thresholds_t = _parse_threshold_list(raw.get("hull_thresholds"), "hull_thresholds",
+                                              0.0, 99.0, allow_empty=True)
+    hull_phrases = _parse_phrase_map(raw.get("hull_phrases"), "hull_phrases")
 
     tts = raw.get("tts")
     display = raw.get("display")
@@ -3963,6 +4096,11 @@ def validate_config(raw: dict[str, Any]) -> AppConfig:
     except (KeyError, IndexError, ValueError) as exc:
         raise ConfigError(f"'recovery_phrase' has invalid format placeholders: {exc}") from exc
     down_phrase = _cfg_str(raw, "down_phrase", allow_empty=False)
+    hull_phrase = _cfg_str(raw, "hull_phrase", allow_empty=False)
+    try:
+        hull_phrase.format(pct="50")
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ConfigError(f"'hull_phrase' has invalid format placeholders: {exc}") from exc
 
     journal_dir_raw = _cfg_str(raw, "journal_dir")
     log_file_raw = _cfg_str(raw, "log_file")
@@ -3992,6 +4130,9 @@ def validate_config(raw: dict[str, Any]) -> AppConfig:
         announce_down=_cfg_bool(raw, "announce_down"),
         down_phrase=down_phrase,
         down_epsilon=_cfg_number(raw, "down_epsilon", 0.0, 5.0),
+        hull_thresholds=hull_thresholds_t,
+        hull_phrase=hull_phrase,
+        hull_phrases=hull_phrases,
         fuel_check_interval_s=_cfg_number(raw, "fuel_check_interval_s", 0.1, 10.0),
         journal_dir=Path(journal_dir_raw).expanduser() if journal_dir_raw.strip() else None,
         log_file=Path(log_file_raw).expanduser() if log_file_raw.strip() else None,
@@ -4033,11 +4174,16 @@ def make_state(cfg: AppConfig) -> ThresholdState:
         announce_down=cfg.announce_down,
         down_phrase=cfg.down_phrase,
         down_epsilon=cfg.down_epsilon,
+        hull_thresholds=cfg.hull_thresholds,
+        hull_phrase=cfg.hull_phrase,
+        hull_phrases=cfg.hull_phrases,
     )
 
 
 def describe_cfg(cfg: AppConfig) -> str:
     parts = [f"thresholds: {_compact_thresholds(list(cfg.thresholds))}%"]
+    if cfg.hull_thresholds:
+        parts.append(f"hull: {_compact_thresholds(list(cfg.hull_thresholds))}%")
     if cfg.recovery_thresholds:
         parts.append(f"restore: {_compact_thresholds(list(cfg.recovery_thresholds))}%")
     parts.append(f"re-arm band: {fmt_pct(cfg.rearm_band)}%")
@@ -4281,6 +4427,8 @@ def format_status_line(sample: ShieldSample, tracker: ShieldMemoryReader,
         parts.append("ShieldsUp=" + ("yes" if live.shields_up else "no"))
         parts.append(f"fuel {live.fuel_main:.1f}/{live.fuel_reservoir:.2f}")
     parts.append("armed: " + state.armed_text())
+    if state.hull_thresholds:
+        parts.append("hull armed: " + state.hull_armed_text())
     if state.recovery_thresholds:
         parts.append("restore armed: " + state.recovery_armed_text())
     return " | ".join(parts)
@@ -4586,10 +4734,11 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                     if last_entity and last_entity != sample.entity:
                         con.info(f"Player ship entity changed: 0x{last_entity:X} -> 0x{sample.entity:X}; "
                                  "thresholds re-baselined silently")
-                    state.baseline(sample.ratio)
+                    state.baseline(sample.ratio, hull_ratio=sample.hull_ratio)
                     last_entity = sample.entity
                     pending_baseline = False
-                    con.debug(f"Baseline at {sample.ratio * 100:.1f}%; armed: {state.armed_text()}")
+                    con.debug(f"Baseline at {sample.ratio * 100:.1f}%; armed: {state.armed_text()}; "
+                              f"hull armed: {state.hull_armed_text()}")
                 for phrase in state.update(sample.ratio):
                     con.announce(phrase, sample.ratio)
                     if tts is not None:
@@ -4598,6 +4747,14 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                         is_recovery = phrase in recovery_phrases
                         hud.toast(phrase, "recovery" if is_recovery else "warning",
                                   threshold=_phrase_threshold(state, phrase, is_recovery))
+                for phrase in state.update_hull(sample.hull_ratio):
+                    con.announce(phrase, sample.hull_ratio if sample.hull_ratio is not None else 0.0,
+                                 label="hull")
+                    if tts is not None:
+                        tts.speak(phrase)
+                    if hud is not None:
+                        hud.toast(phrase, "hull",
+                                  hull_threshold=_hull_phrase_threshold(state, phrase))
                 if hud is not None:
                     hud.update(sample, state, tracker.live_status if tracker is not None else None)
                 if cfg.status_line and now_wall >= next_status_print:
@@ -4668,16 +4825,25 @@ def parse_simulate_spec(spec: str) -> list[float]:
 
 
 def run_simulate(cfg: AppConfig, args: argparse.Namespace) -> int:
-    if args.simulate is None:
+    hull_mode = args.simulate is None
+    spec = getattr(args, "simulate_hull", None) if hull_mode else args.simulate
+    if spec is None:
         return 2
     try:
-        ratios = parse_simulate_spec(args.simulate)
+        ratios = parse_simulate_spec(spec)
     except ValueError as exc:
         print(f"Simulation error: {exc}", file=sys.stderr)
         return 2
     state = make_state(cfg)
-    print(f"{APP_NAME} simulation - {describe_cfg(cfg)} | "
-          f"down: {'on' if cfg.announce_down else 'off'}")
+    if hull_mode:
+        if state.hull_thresholds:
+            desc = f"hull thresholds: {_compact_thresholds(list(state.hull_thresholds))}%"
+        else:
+            desc = "hull thresholds: (none) - hull callouts are disabled"
+        print(f"{APP_NAME} hull simulation - {desc} | confirm: {cfg.confirm_samples} sample(s)")
+    else:
+        print(f"{APP_NAME} simulation - {describe_cfg(cfg)} | "
+              f"down: {'on' if cfg.announce_down else 'off'}")
     tts: SapiTts | PiperTts | KokoroTts | None = None
     if args.speak:
         tts = make_tts(cfg, log=lambda m: print(f"[tts] {m}", file=sys.stderr))
@@ -4689,13 +4855,24 @@ def run_simulate(cfg: AppConfig, args: argparse.Namespace) -> int:
                   file=sys.stderr)
             tts.close(drain=False)
             tts = None
+    hull_ready = False
     for index, ratio in enumerate(ratios, 1):
         pct = ratio * 100.0
-        if not state.baselined:
-            state.baseline(ratio)
-            print(f"  step {index:>3}  {pct:6.1f}%   baseline (armed: {state.armed_text()})")
-            continue
-        phrases = state.update(ratio)
+        if hull_mode:
+            if not hull_ready:
+                state.baseline(1.0, hull_ratio=ratio)
+                hull_ready = True
+                print(f"  step {index:>3}  {pct:6.1f}%   baseline (armed: {state.hull_armed_text()})")
+                continue
+            phrases = state.update_hull(ratio)
+            armed_txt = state.hull_armed_text()
+        else:
+            if not state.baselined:
+                state.baseline(ratio)
+                print(f"  step {index:>3}  {pct:6.1f}%   baseline (armed: {state.armed_text()})")
+                continue
+            phrases = state.update(ratio)
+            armed_txt = state.armed_text()
         line = f"  step {index:>3}  {pct:6.1f}%"
         if phrases:
             for phrase in phrases:
@@ -4703,7 +4880,7 @@ def run_simulate(cfg: AppConfig, args: argparse.Namespace) -> int:
                 if tts is not None:
                     tts.speak(phrase)
         if args.verbose:
-            line += f"   [armed: {state.armed_text()}]"
+            line += f"   [armed: {armed_txt}]"
         print(line)
     if tts is not None:
         tts.close(drain=True, timeout=30.0)
@@ -4725,15 +4902,17 @@ def run_hud_preview(cfg: AppConfig, args: argparse.Namespace) -> int:
         return 2
     print(f"{APP_NAME} HUD preview - {describe_cfg(cfg)} (Ctrl+C to stop)")
     sequence = [100, 88, 74, 74, 62, 49, 49, 38, 24, 24, 18, 9, 4, 0, 0, 12, 25, 25, 50, 50, 75, 100, 100]
+    hull_sequence = [100, 100, 100, 100, 100, 90, 90, 74, 74, 70, 50, 50, 48, 24, 24, 22, 10, 9, 5, 4, 40, 80, 100]
     recovery_phrases = {state.recovery_phrase_for(r) for r in state.recovery_thresholds}
     try:
-        for index, pct in enumerate(sequence, 1):
+        for index, (pct, hull_pct) in enumerate(zip(sequence, hull_sequence), 1):
             ratio = pct / 100.0
-            sample = ShieldSample(ratio=ratio, hull_ratio=0.86, shield_max_mj=7195.0,
+            hull_ratio = hull_pct / 100.0
+            sample = ShieldSample(ratio=ratio, hull_ratio=hull_ratio, shield_max_mj=7195.0,
                                   hull_max=1000.0, entity=0x1234, slot_addr=0x5678,
                                   timestamp=time.time())
             if not state.baselined:
-                state.baseline(ratio)
+                state.baseline(ratio, hull_ratio=hull_ratio)
                 print(f"  step {index:>2}  {pct:5.1f}%   baseline")
             else:
                 line = f"  step {index:>2}  {pct:5.1f}%"
@@ -4742,6 +4921,10 @@ def run_hud_preview(cfg: AppConfig, args: argparse.Namespace) -> int:
                     is_recovery = phrase in recovery_phrases
                     hud.toast(phrase, "recovery" if is_recovery else "warning",
                               threshold=_phrase_threshold(state, phrase, is_recovery))
+                for phrase in state.update_hull(hull_ratio):
+                    line += f'   >>> "{phrase}"'
+                    hud.toast(phrase, "hull",
+                              hull_threshold=_hull_phrase_threshold(state, phrase))
                 print(line)
             hud.update(sample, state, None)
             time.sleep(0.55)
@@ -5442,8 +5625,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--simulate", metavar="VALUES",
                         help="offline state-machine simulation: comma-separated shield percentages; "
                              "use value*N to repeat, e.g. \"100,90,80,74*3,49*2,24*2\"")
+    parser.add_argument("--simulate-hull", metavar="VALUES",
+                        help="offline hull-alert simulation: comma-separated hull percentages; "
+                             "use value*N to repeat, e.g. \"100,74*2,49*2,24*2,9*2,4*2\"")
     parser.add_argument("--speak", action="store_true",
-                        help="with --simulate: actually speak announcements through TTS")
+                        help="with --simulate / --simulate-hull: actually speak announcements through TTS")
     parser.add_argument("--test-tts", action="store_true",
                         help="speak a test phrase through the configured TTS engine (Kokoro by default) and exit")
     parser.add_argument("--list-voices", action="store_true",
@@ -5509,6 +5695,8 @@ def main(argv: list[str] | None = None) -> int:
             return fail(f"Argument error: {exc}", 2)
     if args.confirm_samples is not None and args.confirm_samples < 1:
         return fail("Argument error: --confirm-samples must be >= 1", 2)
+    if args.simulate is not None and args.simulate_hull is not None:
+        return fail("Argument error: use --simulate or --simulate-hull, not both", 2)
     try:
         cfg = load_config(args)
     except ConfigError as exc:
@@ -5539,7 +5727,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_diagnose(cfg, args)
         if args.once:
             return run_once(cfg, args)
-        if args.simulate is not None:
+        if args.simulate is not None or args.simulate_hull is not None:
             return run_simulate(cfg, args)
         if args.hud_preview:
             return run_hud_preview(cfg, args)
