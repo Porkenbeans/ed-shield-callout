@@ -6,17 +6,24 @@ layer 4 is the real end-to-end check in game.
 ## 1. Unit tests (no game, no audio)
 
 ```powershell
-python -m unittest -v test_ed_shield_callout.py test_stability_1_5_5.py
+python -B -m unittest -v test_ed_shield_callout test_stability_1_5_5 test_callout_followup test_callout_edge_cases
 ```
 
-Expected: both files `OK` - 100 tests in `test_ed_shield_callout.py` plus the
-65 v1.5.5 stability/reliability regressions in `test_stability_1_5_5.py` (failed
-StatusManager reads, priority speech queue under a busy worker,
-simultaneous shields-offline + hull warning retention, rapid countdown
-replacement, single-sample rearm rejection, telemetry freshness/stale/recovery
-in a simulated live loop, non-blocking voice picker, direct VoicePickerProcess /
-SpeechEngineLoader tests, journal caching, HUD poll-rate label, toast priority
-and hull-highlight confirmation, config compatibility, clean shutdown).
+Expected: `OK` - 206 tests total: 100 tests in `test_ed_shield_callout.py`,
+94 v1.5.5 stability/reliability regressions in `test_stability_1_5_5.py`,
+9 follow-up regressions in `test_callout_followup.py`, and 3 edge-case
+regressions in `test_callout_edge_cases.py` (failed StatusManager reads,
+priority speech queue under a busy worker, simultaneous shields-offline + hull
+warning retention, rapid countdown replacement, single-sample rearm rejection,
+telemetry freshness/stale/recovery and long-stall gap handling in a simulated
+live loop, non-blocking voice picker, deferred voice switching and worker-startup
+cancellation, journal caching/rotation ordering, archived-journal candidate
+exclusion and archive-skip handling, HUD poll-rate label, toast priority with
+independent threshold highlights, ship/session/game exit clearing of old-ship
+alerts and queued speech, tray refresh with `status_line` off, unique temporary
+WAV/`.part` paths across overlapping engines and requests, forced-close
+cancellation of stalled synthesis without caching or leftover temp files, normal
+drain when requested, config compatibility, clean shutdown).
 
 The 100 tests cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
@@ -319,6 +326,11 @@ in the background (cached in tts/cache)`; after ~40-60 s the first run has all
 23 phrases cached and `tts/cache/` holds that many `.wav` files.
 
 **Test "burst" + re-arm with Silent Running (no combat needed):**
+A single confirmed 100% -> 0% drop is expected to speak only **"Shields
+offline. Take evasive maneuvers."** Intermediate 25/10/5 warnings are only
+expected when shields actually persist at those levels long enough to confirm
+(`confirm_samples` consecutive polls, 2 by default) - for example slow damage
+from NPC fire. A one-step collapse like Silent Running should never speak them.
 1. Bind/toggle Silent Running while stationary in normal space. Shields
    collapse to 0 in one step, so the tool should speak only the lowest crossed
    threshold: **"Shields offline. Take evasive maneuvers."** (25, 10, 5 are
@@ -377,7 +389,10 @@ without shields). With hull at 100% and `hull armed: 75, 50, 25, 10, 5`:
   line shows `hull armed: 50, 25, 10, 5` and nothing is spoken for 75%. Later
   hull damage past 50% speaks normally, and repairing above 77% re-arms 75.
 - **Shield/hull independence:** a shield hit crossing 50% must not consume the
-  hull 50% alert, and a hull hit must not consume a shield threshold.
+  hull 50% alert, and a hull hit must not consume a shield threshold. If shields
+  go offline while hull crosses 50%, the offline toast stays on top, but the
+  50 hull tick and red hull bar must still light up (highlights are independent
+  of which toast wins).
 
 **Test fast-countdown pacing:** during the damage run, if shields fall several
 percent per second, you may hear a special phrase followed by only the latest
@@ -405,7 +420,10 @@ instead.
   engine if configured (`"engine": "sapi"`).
 
 **Test stale-telemetry handling (v1.5.5):** while locked onto your ship, cause
-a brief telemetry hiccup (alt-tab/load screen is easiest) and watch:
+a real telemetry stall (a load screen / main-menu transition or another real
+pause in memory reads). Focus changes alone (alt-tab) may not interrupt memory
+reads and are not a reliable way to simulate missing telemetry; the
+deterministic offline suite covers the timer paths. Watch:
 - 1-2 missed polls: no HUD flicker, no false warnings, tray still shows the
   live shield value.
 - Missing for about a second (`max(1 s, 3 / poll_hz)`): HUD switches to
@@ -416,8 +434,42 @@ a brief telemetry hiccup (alt-tab/load screen is easiest) and watch:
 - When valid readings return: log prints `Telemetry recovered after ...;
   live updates resumed.`, HUD/tray resume live values, and partial
   confirmations from before the gap do not combine with samples after it.
+- If the loop itself stalls long enough between two valid readings (so no poll
+  returns missing), the log prints `Telemetry gap ... between readings; pending
+  confirmations cleared.`; confirmed armed thresholds for the same ship stay,
+  a pre-stall partial confirmation cannot pair with the post-stall sample, and
+  there is no false stale/HUD flicker.
+- With `"display.status_line": false`, the console status line is off but the
+  tray status still updates on `status_interval_s` (default 5 s) with the live
+  shield value.
 - If the HUD is visible, its top-right label mirrors `poll_hz` (e.g. set
   `"poll_hz": 10` -> `LIVE · 10 Hz`).
+
+**Test live voice switching + ship change (v1.5.5):** trigger an alert (e.g.
+Silent Running -> offline line or a hull warning), then immediately use tray ->
+**Voice picker...** and save a different voice. The old voice should finish its
+current line and any already-queued line before the new voice takes over; the
+confirmed alert must not be cut off and you should never hear two voices at
+once. A failed/unsupported voice switch should keep the previous voice
+working. If you swap ships / die and redeploy / exit the game while an
+old-ship alert is still queued or its toast/red highlights are visible, the old
+unspoken combat lines must not play over the new session, and the old toast and
+threshold highlights should clear before the fresh baseline (a manual **Test
+voice** line may still finish). Quitting while a new voice is still loading or
+while a synthesis request is stalled should return promptly and leave no
+temporary WAV/`.part` files behind in `%TEMP%\ed_shield_callout_tts` or
+`tts/cache/`.
+
+**Test journal rotation / archived journal (v1.5.5):** during a live session
+watch the log across an Elite journal rotation (new session / ship change).
+Unread complete lines from the end of the old journal should be processed once,
+before the new journal's first lines; after the switch the old archived
+journal's historical events must not replay. If the current journal file
+disappears while older archives remain, the tool should stay quiet instead of
+replaying an archive, and then pick up a genuinely new journal from its start
+as soon as it appears, even if an archived journal's timestamp was touched
+newer in the meantime. The new journal's events should be announced once, in
+order, without requiring another write to it.
 
 **Test silent baseline:** get your shields below 75% (e.g. ~60%) before
 starting the tool, then launch it. The status line should show `armed: 50, 25,

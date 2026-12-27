@@ -1565,6 +1565,8 @@ class SapiTts:
         self._busy = False
         self._worker: threading.Thread | None = None
         self._closed = False
+        self._closing = threading.Event()
+        self._io_abort = threading.Event()
         self._fallback_warned = False
 
     # -- worker process ------------------------------------------------------
@@ -1590,6 +1592,8 @@ class SapiTts:
             self._ready.set()  # unblock waiters if the worker died during startup
 
     def _spawn_locked(self) -> bool:
+        if self._closed or self._closing.is_set():
+            return False
         exe = _powershell_exe()
         script = self._worker_script()
         self._ready.clear()
@@ -1605,7 +1609,16 @@ class SapiTts:
         self._reader_thread = threading.Thread(target=self._reader, args=(proc,),
                                                name="tts-reader", daemon=True)
         self._reader_thread.start()
-        if not self._ready.wait(timeout=10.0) or proc.poll() is not None:
+        deadline = time.monotonic() + 10.0
+        while not self._ready.wait(timeout=0.05):
+            if self._closing.is_set() or self._closed:
+                break
+            if proc.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                break
+        if (not self._ready.is_set() or proc.poll() is not None
+                or self._closing.is_set() or self._closed):
             self._kill_locked()
             return False
         return True
@@ -1651,6 +1664,8 @@ class SapiTts:
         if not clean:
             return True
         with self._io_lock:
+            if self._io_abort.is_set():
+                return False
             if not self._ensure_proc_locked():
                 return False
             proc = self._proc
@@ -1663,11 +1678,15 @@ class SapiTts:
                 self._kill_locked()
                 return False
             timeout = 8.0 + 0.12 * len(clean)
-            if not self._done.wait(timeout=timeout):
-                self._log("TTS worker timed out mid-sentence; restarting it")
-                self._kill_locked()
-                return False
-            return True
+            deadline = time.monotonic() + timeout
+            while not self._done.wait(timeout=0.05):
+                if self._io_abort.is_set():
+                    return False
+                if time.monotonic() >= deadline:
+                    self._log("TTS worker timed out mid-sentence; restarting it")
+                    self._kill_locked()
+                    return False
+            return not self._io_abort.is_set()
 
     def _speak_oneshot(self, text: str) -> bool:
         clean = " ".join(str(text).split())
@@ -1695,12 +1714,16 @@ class SapiTts:
     # -- public API ------------------------------------------------------------
     def prewarm(self) -> bool:
         with self._io_lock:
+            if self._closed or self._closing.is_set():
+                return False
             return self._ensure_proc_locked()
 
     def speak_sync(self, text: str) -> bool:
         """Blocking speak (used by --test-tts and --simulate --speak)."""
         if self._speak_sync(text):
             return True
+        if self._closed or self._closing.is_set() or self._io_abort.is_set():
+            return False
         if not self._fallback_warned:
             self._fallback_warned = True
             self._log("TTS worker unavailable; falling back to one-shot speech")
@@ -1719,6 +1742,8 @@ class SapiTts:
                 self._busy = True
             try:
                 if not self._speak_sync(item.text):
+                    if self._closed or self._closing.is_set() or self._io_abort.is_set():
+                        continue
                     if not self._fallback_warned:
                         self._fallback_warned = True
                         self._log("TTS worker unavailable; falling back to one-shot speech")
@@ -1757,7 +1782,27 @@ class SapiTts:
                 self._cv.wait(timeout=remaining)
             return True
 
+    def has_pending_speech(self) -> bool:
+        with self._cv:
+            return bool(self._pending) or self._busy
+
+    def discard_pending_combat(self) -> int:
+        with self._cv:
+            keep = [p for p in self._pending if p.category == ANNOUNCE_MANUAL]
+            dropped = len(self._pending) - len(keep)
+            self._pending[:] = keep
+            return dropped
+
     def close(self, drain: bool = True, timeout: float = 15.0) -> None:
+        self._closing.set()
+        with self._cv:
+            if self._closed:
+                return
+        if drain:
+            self.wait_drained(timeout=timeout)
+        # After draining (or immediately for a forced close), stop any stalled
+        # synthesis so close does not wait on the worker's speech timeout.
+        self._io_abort.set()
         with self._cv:
             if self._closed:
                 return
@@ -1766,8 +1811,6 @@ class SapiTts:
                 self._pending.clear()
             self._cv.notify_all()
             worker = self._worker
-        if drain and worker is not None and worker.is_alive():
-            self.wait_drained(timeout=timeout)
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.0)
         with self._io_lock:
@@ -1950,6 +1993,21 @@ def list_kokoro_voices(tts_dir: Path) -> list[str]:
         return []
 
 
+_TEMP_NAME_LOCK = threading.Lock()
+_TEMP_NAME_COUNTER = 0
+_TEMP_PROCESS_NONCE = os.urandom(4).hex()
+_CACHE_REPLACE_LOCK = threading.Lock()
+
+
+def _unique_temp_tag() -> str:
+    """Process-unique token for temporary WAV/staging files (engines/threads)."""
+    global _TEMP_NAME_COUNTER
+    with _TEMP_NAME_LOCK:
+        _TEMP_NAME_COUNTER += 1
+        seq = _TEMP_NAME_COUNTER
+    return f"{os.getpid()}_{_TEMP_PROCESS_NONCE}_{seq}"
+
+
 class PiperTts:
     """Speaks text with the open-source Piper neural TTS engine.
 
@@ -1995,8 +2053,11 @@ class PiperTts:
         self._busy_is_speak = False
         self._worker: threading.Thread | None = None
         self._closed = False
+        self._closing = threading.Event()
+        self._io_abort = threading.Event()
         self._play_warned = False
         self._tmp_dir = Path(tempfile.gettempdir()) / "ed_shield_callout_tts"
+        self._tmp_nonce = _unique_temp_tag()
         self._tmp_seq = 0
         try:
             self._tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -2063,6 +2124,9 @@ class PiperTts:
 
     def _spawn_locked(self) -> bool:
         self._startup_error = None
+        if self._closed or self._closing.is_set():
+            self._startup_error = "cancelled"
+            return False
         self._ready.clear()
         self._done.clear()
         problem = self._validate_assets()
@@ -2092,13 +2156,25 @@ class PiperTts:
                                                name=f"{self._label.lower()}-reader", daemon=True)
         self._reader_thread.start()
         deadline = time.monotonic() + self._startup_timeout_s
-        while not self._ready.wait(timeout=0.2):
+        cancelled = False
+        # Wait in short slices and wake on close() so cancelling a voice switch
+        # never has to sit out the full (up to 90 s) model-load timeout.
+        while not self._ready.wait(timeout=0.05):
+            if self._closing.is_set() or self._closed:
+                cancelled = True
+                break
             if proc.poll() is not None:
                 break
             if time.monotonic() >= deadline:
                 self._startup_error = (f"{self._label} worker did not become ready within "
                                        f"{self._startup_timeout_s:.0f}s")
                 break
+        if not cancelled and (self._closing.is_set() or self._closed):
+            cancelled = True
+        if cancelled:
+            self._startup_error = "cancelled"
+            self._kill_locked()
+            return False
         if self._startup_error or proc.poll() is not None or not self._ready.is_set():
             if self._startup_error is None:
                 self._startup_error = f"{self._label} worker exited during startup"
@@ -2151,10 +2227,14 @@ class PiperTts:
         with self._io_lock:
             self._tmp_seq += 1
             seq = self._tmp_seq
-        return self._tmp_dir / f"say_{os.getpid()}_{seq}.wav"
+        # Unique per engine (and process) so two engines rendering in the same
+        # process can never overwrite or clean up each other's temporary WAV.
+        return self._tmp_dir / f"say_{self._tmp_nonce}_{seq}.wav"
 
     def _synthesize(self, text: str, out_path: Path) -> bool:
         with self._io_lock:
+            if self._io_abort.is_set():
+                return False
             if not self._ensure_proc_locked():
                 return False
             proc = self._proc
@@ -2173,7 +2253,19 @@ class PiperTts:
                 self._kill_locked()
                 return False
             timeout = 25.0 + 0.15 * len(text)
-            if not self._done.wait(timeout=timeout):
+            deadline = time.monotonic() + timeout
+            cancelled = False
+            # Wait in short slices so a forced close() can cancel a stalled
+            # synthesis without holding _io_lock until the full timeout.
+            while not self._done.wait(timeout=0.05):
+                if self._io_abort.is_set():
+                    cancelled = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+            if cancelled or self._io_abort.is_set():
+                return False
+            if not self._done.is_set():
                 self._log(f"{self._label} TTS worker timed out mid-sentence; restarting it")
                 self._kill_locked()
                 return False
@@ -2242,18 +2334,38 @@ class PiperTts:
 
     def _store_cache(self, text: str, wav_path: Path) -> Path | None:
         final = self.cache_path_for(text)
-        part = final.with_name(final.name + ".part")
+        # A unique staging file per store lets concurrent renders of the same
+        # phrase (same final cache key) finish safely without one store
+        # replacing or deleting another's .part file.
+        part = final.with_name(f"{final.name}.{_unique_temp_tag()}.part")
         try:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
+            if self._io_abort.is_set():
+                return None
             shutil.copyfile(wav_path, part)
-            os.replace(part, final)
-            return final
+            # Serialize the tiny rename in-process; on Windows two concurrent
+            # replaces of the same destination can transiently fail. A short
+            # retry also covers another process holding the cached file open.
+            for attempt in range(4):
+                if self._io_abort.is_set():
+                    break
+                try:
+                    with _CACHE_REPLACE_LOCK:
+                        if self._io_abort.is_set():
+                            break
+                        os.replace(part, final)
+                    return final
+                except OSError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
         except OSError:
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            return None
+            pass
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        return None
 
     @staticmethod
     def _unlink(path: Path) -> None:
@@ -2272,10 +2384,13 @@ class PiperTts:
             return self._play(cached)
         out_path = self._next_wav_path()
         ok = self._synthesize(clean, out_path)
-        if not ok:
+        if not ok or self._io_abort.is_set():
             self._unlink(out_path)
             return False
         stored = self._store_cache(clean, out_path)
+        if self._io_abort.is_set():
+            self._unlink(out_path)
+            return False
         play_path = stored or out_path
         try:
             return self._play(play_path)
@@ -2288,7 +2403,7 @@ class PiperTts:
             return
         out_path = self._next_wav_path()
         try:
-            if self._synthesize(clean, out_path):
+            if self._synthesize(clean, out_path) and not self._io_abort.is_set():
                 self._store_cache(clean, out_path)
         finally:
             self._unlink(out_path)
@@ -2296,6 +2411,8 @@ class PiperTts:
     # -- public API (same shape as SapiTts) -----------------------------------
     def prewarm(self) -> bool:
         with self._io_lock:
+            if self._closed or self._closing.is_set():
+                return False
             return self._ensure_proc_locked()
 
     def speak_sync(self, text: str) -> bool:
@@ -2389,12 +2506,39 @@ class PiperTts:
                 self._cv.wait(timeout=remaining)
             return True
 
+    def has_pending_speech(self) -> bool:
+        """True while a spoken line is playing or queued (cache pre-rendering
+        does not count). Used to pick a safe point for a voice-switch handoff."""
+        with self._cv:
+            return bool(self._pending) or (self._busy and self._busy_is_speak)
+
+    def discard_pending_combat(self) -> int:
+        """Drop queued combat/state announcements that have not started playing.
+
+        Manual speech (test voice, explicit lines) and a line already playing
+        are kept. Used when the ship or game session changes so old-ship alerts
+        do not speak over the new ship."""
+        with self._cv:
+            keep = [p for p in self._pending if p.category == ANNOUNCE_MANUAL]
+            dropped = len(self._pending) - len(keep)
+            self._pending[:] = keep
+            return dropped
+
     def close(self, drain: bool = True, timeout: float = 15.0) -> None:
+        # Wake any in-progress startup wait immediately, even though the
+        # prewarm/loader thread still holds _io_lock until it notices.
+        self._closing.set()
         with self._cv:
             if self._closed:
                 return
         if drain:
+            # Let speech already playing and queued finish (up to timeout).
+            # Cache pre-rendering is ignored here and remains abortable.
             self.wait_drained(timeout=timeout)
+        # No speech will be accepted now. Interrupt any stalled synthesis
+        # (including background cache pre-rendering) so shutdown never waits
+        # out the worker's full synthesis timeout while holding _io_lock.
+        self._io_abort.set()
         with self._cv:
             if self._closed:
                 return
@@ -2595,6 +2739,9 @@ class StatusWatcher:
         self._journal_dir_mtime_ns: int | None = None
         self._journal_next_scan = 0.0
         self._journal_file_id: tuple[int, int] | None = None
+        self._journal_key: tuple[int, str] | None = None
+        self._journal_active_gone = False
+        self._journal_archives: set[Path] = set()
 
     @staticmethod
     def _file_id(st: os.stat_result) -> tuple[int, int]:
@@ -2652,6 +2799,11 @@ class StatusWatcher:
         best: Path | None = None
         best_key: tuple[int, str] | None = None
         for p in entries:
+            if p in self._journal_archives:
+                # A known archived journal must not win candidate selection just
+                # because its mtime was touched; keep looking for an eligible
+                # journal so a genuine new one is still picked up immediately.
+                continue
             try:
                 mtime = p.stat().st_mtime_ns
             except OSError:
@@ -2670,84 +2822,30 @@ class StatusWatcher:
         except OSError:
             return None
 
-    def poll_journal(self) -> list[dict[str, Any]]:
-        """Return journal events appended since the last call (first call starts at EOF).
+    def _read_journal_events(self, path: Path, size: int) -> list[dict[str, Any]]:
+        """Read newly appended complete lines from ``path`` after ``_journal_offset``.
 
-        The active journal file is cached: appends are read on every call with
-        one stat, and the directory is only rescanned when its mtime changes
-        (file created/rotated), the cached file disappears, or the bounded
-        safety-net interval elapses. Deletion, truncation and replacement are
-        handled too."""
-        now = time.monotonic()
-        latest = self._journal_path
-        size: int | None = None
-        if latest is not None:
-            try:
-                st = latest.stat()
-            except OSError:
-                latest = None
-                size = None
-            else:
-                size = st.st_size
-                file_id = self._file_id(st)
-                if self._journal_file_id is not None and file_id != self._journal_file_id:
-                    # Same filename now points at a different file (replaced):
-                    # restart from the beginning instead of trusting the old offset.
-                    self._journal_offset = 0
-                    self._journal_partial = b""
-                self._journal_file_id = file_id
-        dir_mtime = self._dir_mtime_ns()
-        if (latest is None or dir_mtime != self._journal_dir_mtime_ns
-                or now >= self._journal_next_scan):
-            self._journal_dir_mtime_ns = dir_mtime
-            self._journal_next_scan = now + self.JOURNAL_RESCAN_INTERVAL_S
-            scanned = self._latest_journal()
-            if scanned is None:
-                return []
-            if scanned != self._journal_path:
-                self._journal_path = scanned
-                self._journal_partial = b""
-                self._journal_offset = 0
-                self._journal_file_id = None
-                size = None
-            latest = scanned
-            if latest is None:
-                return []
-        if latest is None or self._journal_path is None:
-            return []
-        if size is None:
-            try:
-                st = latest.stat()
-            except OSError:
-                return []
-            size = st.st_size
-            self._journal_file_id = self._file_id(st)
-        if not self._journal_initialized:
-            self._journal_path = latest
-            self._journal_offset = size
-            self._journal_partial = b""
-            self._journal_initialized = True
-            return []
-        events: list[dict[str, Any]] = []
-        if self._journal_path != latest:
-            self._journal_path = latest
-            self._journal_offset = 0
-            self._journal_partial = b""
-        elif size < self._journal_offset:
+        ``size`` is the file size observed for ``path``; a smaller size means the
+        file was truncated. Any trailing partial line is kept for the next read
+        of the SAME file; callers reset it before switching to another file."""
+        if size < self._journal_offset:
             self._journal_offset = 0
             self._journal_partial = b""
         if size == self._journal_offset:
             return []
         try:
-            with open(latest, "rb") as fh:
+            with open(path, "rb") as fh:
                 fh.seek(self._journal_offset)
                 chunk = fh.read()
         except OSError:
+            return []
+        if not chunk:
             return []
         self._journal_offset += len(chunk)
         data = self._journal_partial + chunk
         lines = data.split(b"\n")
         self._journal_partial = lines.pop()
+        events: list[dict[str, Any]] = []
         for line in lines:
             line = line.strip()
             if not line:
@@ -2758,6 +2856,155 @@ class StatusWatcher:
                 continue
             if isinstance(ev, dict):
                 events.append(ev)
+        return events
+
+    def poll_journal(self) -> list[dict[str, Any]]:
+        """Return journal events appended since the last call (first call starts at EOF).
+
+        The active journal file is cached: appends are read on every call with
+        one stat, and the directory is only rescanned when its mtime changes
+        (file created/rotated), the cached file disappears, or the bounded
+        safety-net interval elapses. On rotation any unread complete lines at
+        the end of the previous journal are delivered before the new journal's
+        lines (in order, once); a partial line is never carried across files.
+        Deletion, truncation and same-name replacement are handled too. If the
+        active journal disappears and only an older archived journal remains,
+        that archive is not replayed; a genuinely newer journal is still
+        picked up from its start."""
+        now = time.monotonic()
+        cached_path = self._journal_path
+        cached_size: int | None = None
+        cached_missing = False
+        if cached_path is not None:
+            try:
+                st = cached_path.stat()
+            except OSError:
+                cached_missing = True
+            else:
+                cached_size = st.st_size
+                self._journal_key = (int(st.st_mtime_ns), cached_path.name)
+                if self._journal_active_gone:
+                    # The active journal was absent on an earlier scan and this
+                    # path is now present again: read it as a fresh session.
+                    self._journal_offset = 0
+                    self._journal_partial = b""
+                    self._journal_file_id = None
+                    self._journal_active_gone = False
+                file_id = self._file_id(st)
+                if self._journal_file_id is not None and file_id != self._journal_file_id:
+                    # Same filename now points at a different file (replaced):
+                    # restart from the beginning instead of trusting the old offset.
+                    self._journal_offset = 0
+                    self._journal_partial = b""
+                self._journal_file_id = file_id
+        dir_mtime = self._dir_mtime_ns()
+        need_scan = (cached_path is None or cached_missing
+                     or dir_mtime != self._journal_dir_mtime_ns
+                     or now >= self._journal_next_scan)
+        if not need_scan:
+            if cached_path is None or cached_size is None:
+                return []
+            if not self._journal_initialized:
+                self._journal_offset = cached_size
+                self._journal_partial = b""
+                self._journal_initialized = True
+                return []
+            return self._read_journal_events(cached_path, cached_size)
+
+        self._journal_dir_mtime_ns = dir_mtime
+        self._journal_next_scan = now + self.JOURNAL_RESCAN_INTERVAL_S
+        scanned = self._latest_journal()
+        if scanned is None:
+            if cached_path is not None and cached_missing:
+                self._journal_active_gone = True
+            return []
+        if cached_path is None or not self._journal_initialized:
+            # First attach: start at the end of the current journal silently.
+            try:
+                st = scanned.stat()
+            except OSError:
+                return []
+            self._journal_path = scanned
+            self._journal_offset = st.st_size
+            self._journal_partial = b""
+            self._journal_file_id = self._file_id(st)
+            scanned_key = (int(st.st_mtime_ns), scanned.name)
+            self._journal_key = scanned_key
+            self._journal_initialized = True
+            self._journal_active_gone = False
+            # Remember journals that already existed and rank at/below the
+            # attached one: they are archives and must never be replayed if
+            # the active file later disappears. (A file created after the
+            # attach ranks newer and is not archived here.)
+            archives: set[Path] = set()
+            try:
+                candidates = list(self.journal_dir.glob("Journal.*.log"))
+            except OSError:
+                candidates = []
+            for candidate in candidates:
+                if candidate == scanned:
+                    continue
+                try:
+                    cand_st = candidate.stat()
+                except OSError:
+                    continue
+                if (int(cand_st.st_mtime_ns), candidate.name) <= scanned_key:
+                    archives.add(candidate)
+            self._journal_archives = archives
+            return []
+
+        events: list[dict[str, Any]] = []
+        if scanned != cached_path:
+            try:
+                scanned_st = scanned.stat()
+            except OSError:
+                return []
+            scanned_key = (int(scanned_st.st_mtime_ns), scanned.name)
+            cached_key = self._journal_key
+            if scanned in self._journal_archives or (
+                    cached_key is not None and scanned_key <= cached_key):
+                # Older archived journal left behind after the active journal
+                # disappeared. Never treat its history as a new session; keep
+                # the active cursor and wait for a genuinely newer journal.
+                self._journal_archives.add(scanned)
+                if cached_missing or cached_size is None:
+                    self._journal_active_gone = True
+                    return []
+                return self._read_journal_events(cached_path, cached_size)
+            # Rotation: finish the old file before resetting the offset for the
+            # new one, so complete events written just before the switch are not
+            # lost. The old partial line is intentionally dropped (never joined
+            # with the new journal's bytes).
+            if not cached_missing and cached_size is not None:
+                events.extend(self._read_journal_events(cached_path, cached_size))
+            if cached_path is not None:
+                self._journal_archives.add(cached_path)
+            self._journal_archives.discard(scanned)
+            self._journal_path = scanned
+            self._journal_offset = 0
+            self._journal_partial = b""
+            self._journal_file_id = self._file_id(scanned_st)
+            self._journal_key = scanned_key
+            self._journal_active_gone = False
+            events.extend(self._read_journal_events(scanned, scanned_st.st_size))
+            return events
+
+        if cached_missing or cached_size is None:
+            # The scan found the cached path even though the initial stat
+            # failed: it appeared while polling. Read it from the start.
+            try:
+                scanned_st = scanned.stat()
+            except OSError:
+                return events
+            self._journal_offset = 0
+            self._journal_partial = b""
+            self._journal_file_id = self._file_id(scanned_st)
+            self._journal_key = (int(scanned_st.st_mtime_ns), scanned.name)
+            self._journal_active_gone = False
+            events.extend(self._read_journal_events(scanned, scanned_st.st_size))
+            return events
+
+        events.extend(self._read_journal_events(cached_path, cached_size))
         return events
 
 
@@ -3773,6 +4020,16 @@ class HudOverlay:
             return ANNOUNCE_PRIORITY[ANNOUNCE_CRITICAL_OFFLINE]
         return ANNOUNCE_PRIORITY[ANNOUNCE_SHIELD_WARNING]
 
+    @staticmethod
+    def _clear_alert_fields_locked(s: HudSnapshot) -> None:
+        s.toast_text = ""
+        s.toast_kind = ""
+        s.toast_priority = 0
+        s.toast_started = 0.0
+        s.toast_until = 0.0
+        s.hot_threshold = None
+        s.hull_hot = None
+
     def toast(self, text: str, kind: str, threshold: float | None = None,
               hull_threshold: float | None = None, *,
               category: str | None = None) -> None:
@@ -3780,24 +4037,37 @@ class HudOverlay:
         priority = self._toast_priority(kind, threshold, hull_threshold, category)
         with self._lock:
             s = self._state
-            active = bool(s.toast_text) and now < s.toast_until
-            if active and priority < s.toast_priority:
-                # Keep the more important toast on screen unchanged.
-                return
+            # The crossed-threshold indicators are independent of which toast
+            # wins the banner: a lower-priority hull alert still lights its red
+            # tick (and a shield warning its tick) even while a more important
+            # toast stays on screen.
             if threshold is not None:
                 s.hot_threshold = threshold
             if hull_threshold is not None:
                 s.hull_hot = hull_threshold
+            active = bool(s.toast_text) and now < s.toast_until
+            if active and priority < s.toast_priority:
+                # Keep the more important toast on screen unchanged.
+                return
             s.toast_text = text
             s.toast_kind = kind
             s.toast_priority = priority
             s.toast_started = now
             s.toast_until = now + self._toast_seconds
 
+    def clear_combat_alerts(self) -> None:
+        """Drop a visible alert toast and threshold highlights without leaving live mode.
+
+        Used on a confirmed ship/session change: the next update() repaints the
+        fresh ship's own state."""
+        with self._lock:
+            self._clear_alert_fields_locked(self._state)
+
     def set_searching(self) -> None:
         with self._lock:
             s = self._state
-            if s.mode == "searching" and not s.toast_text and not s.toast_priority:
+            if (s.mode == "searching" and not s.toast_text and not s.toast_priority
+                    and s.hot_threshold is None and s.hull_hot is None):
                 return
             s.mode = "searching"
             s.ratio = 0.0
@@ -3808,13 +4078,7 @@ class HudOverlay:
             s.warning = False
             s.armed_text = ""
             s.restore_text = ""
-            s.toast_text = ""
-            s.toast_kind = ""
-            s.toast_priority = 0
-            s.toast_started = 0.0
-            s.toast_until = 0.0
-            s.hot_threshold = None
-            s.hull_hot = None
+            self._clear_alert_fields_locked(s)
 
     def set_game_pid(self, pid: int | None) -> None:
         self._game_pid = pid
@@ -4871,6 +5135,11 @@ class SpeechEngineLoader:
             self._ready_engine = None
             return eng
 
+    def peek_engine(self) -> Any:
+        """Look at the ready engine without taking ownership (None if not ready/failed)."""
+        with self._lock:
+            return self._ready_engine
+
     @staticmethod
     def _close_engine(eng: Any) -> None:
         if eng is not None:
@@ -4947,14 +5216,20 @@ class TelemetryFreshness:
     timeout_s: float
     last_valid_at: float | None = None
     stale: bool = False
+    last_gap_long: bool = False
 
     @classmethod
     def for_poll_rate(cls, poll_hz: float) -> "TelemetryFreshness":
         return cls(timeout_s=telemetry_freshness_timeout_s(poll_hz))
 
     def mark_valid(self, now: float) -> tuple[bool, float | None]:
-        """Record a valid reading. Returns (recovered_from_stale, gap_seconds)."""
+        """Record a valid reading. Returns (recovered_from_stale, gap_seconds).
+
+        ``last_gap_long`` is also set when the time since the previous valid
+        reading reached the stale timeout even though no poll returned None
+        (for example the loop itself was stalled)."""
         gap = None if self.last_valid_at is None else max(0.0, now - self.last_valid_at)
+        self.last_gap_long = gap is not None and gap >= self.timeout_s
         recovered = self.stale
         self.last_valid_at = now
         self.stale = False
@@ -4973,6 +5248,7 @@ class TelemetryFreshness:
     def reset(self) -> None:
         self.last_valid_at = None
         self.stale = False
+        self.last_gap_long = False
 
 
 def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
@@ -5056,6 +5332,7 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
     last_entity = 0
     pending_baseline = True
     next_status_print = 0.0
+    next_tray_refresh = 0.0
     next_watch = 0.0
     next_missing = 0.0
     poll_interval = 1.0 / cfg.poll_hz
@@ -5066,7 +5343,11 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
     retired_tts: list[threading.Thread] = []
 
     def _retire_tts(old: Any) -> None:
-        """Close a replaced engine off the main loop so telemetry keeps polling."""
+        """Close a replaced engine off the main loop so telemetry keeps polling.
+
+        Only called once the old engine has finished its current line and its
+        spoken queue is empty, so closing without draining cannot cut off a
+        confirmed alert and two voices never play at once."""
         if old is None:
             return
         def _close() -> None:
@@ -5077,6 +5358,38 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
         t = threading.Thread(target=_close, name="tts-retire", daemon=True)
         t.start()
         retired_tts.append(t)
+
+    def _tts_draining(engine: Any) -> bool:
+        """Non-blocking check: is this engine still playing or holding speech?"""
+        if engine is None:
+            return False
+        probe = getattr(engine, "has_pending_speech", None)
+        if probe is None:
+            return False
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+
+    def _discard_combat_speech() -> None:
+        """Drop queued old-ship/old-session combat callouts; keep manual speech."""
+        if tts is None:
+            return
+        purge = getattr(tts, "discard_pending_combat", None)
+        if purge is None:
+            return
+        try:
+            purge()
+        except Exception:
+            pass
+
+    def _clear_hud_alerts() -> None:
+        """Clear the HUD toast and threshold highlights on a ship/session change."""
+        if hud is None:
+            return
+        clear = getattr(hud, "clear_combat_alerts", None)
+        if clear is not None:
+            clear()
 
     try:
         while True:
@@ -5106,20 +5419,25 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                 else:
                     con.warn(f"Voice picker exited with code {picker_rc}.")
             if engine_load is not None and engine_load.poll():
-                job = engine_load
-                engine_load = None
-                engine = job.take_engine()
-                if engine is not None:
-                    old_tts = tts
-                    tts = engine
-                    cfg = job.cfg
-                    con.info(f"Speech switched: {tts_engine_label(cfg)}.")
-                    con.info(f"Voice updated: engine={cfg.tts_engine}, voice={cfg.tts_voice}.")
-                    if old_tts is not None:
-                        _retire_tts(old_tts)
-                else:
-                    con.warn(f"The new voice could not start ({job.error or 'speech engine failed'}); "
-                             "keeping the previous speech engine.")
+                if engine_load.peek_engine() is None or not _tts_draining(tts):
+                    job = engine_load
+                    engine_load = None
+                    engine = job.take_engine()
+                    if engine is not None:
+                        old_tts = tts
+                        tts = engine
+                        cfg = job.cfg
+                        con.info(f"Speech switched: {tts_engine_label(cfg)}.")
+                        con.info(f"Voice updated: engine={cfg.tts_engine}, voice={cfg.tts_voice}.")
+                        if old_tts is not None:
+                            _retire_tts(old_tts)
+                    else:
+                        con.warn(f"The new voice could not start ({job.error or 'speech engine failed'}); "
+                                 "keeping the previous speech engine.")
+                # else: the replacement engine is ready, but the current voice is
+                # still playing or has queued announcements. Keep it active and
+                # retry on the next loop tick (non-blocking) so nothing confirmed
+                # is cut off by close(drain=False) and voices never overlap.
 
             if tray is not None:
                 action = tray.get_action()
@@ -5235,7 +5553,10 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                 last_entity = 0
                 pending_baseline = True
                 next_status_print = 0.0
+                next_tray_refresh = 0.0
                 freshness.reset()
+                _discard_combat_speech()
+                _clear_hud_alerts()
                 con.info(f"Attached: pid={pid}, module base=0x{proc.module_base:X}, "
                          f"size={proc.module_size / (1024 * 1024):.1f} MB")
                 con.info(f"Build: {profile.game_version} ({profile.build_id[:12]}...) | {proc.exe_path}")
@@ -5259,6 +5580,8 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                         con.info(f"Journal: {etype}" + (f" ({detail})" if detail else "")
                                  + " -> relocking, re-baselining")
                         tracker.request_relock(f"journal {etype}")
+                        _discard_combat_speech()
+                        _clear_hud_alerts()
                         pending_baseline = True
                     elif etype == "ShieldState":
                         con.debug(f"Journal: ShieldState ShieldsUp={ev.get('ShieldsUp')}")
@@ -5280,7 +5603,10 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                 last_entity = 0
                 pending_baseline = True
                 next_missing = 0.0
+                next_tray_refresh = 0.0
                 freshness.reset()
+                _discard_combat_speech()
+                _clear_hud_alerts()
                 if hud is not None:
                     hud.set_searching()
                     hud.set_game_pid(None)
@@ -5292,17 +5618,37 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
 
             if sample is not None:
                 recovered, gap = freshness.mark_valid(time.monotonic())
+                long_gap = freshness.last_gap_long
                 did_baseline = False
                 if recovered:
                     gap_txt = f" after {gap:.1f}s" if gap is not None else ""
                     con.info(f"Telemetry recovered{gap_txt}; live updates resumed.")
                     next_status_print = 0.0
+                    next_tray_refresh = now_wall + cfg.status_interval_s
+                    if tray is not None:
+                        tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
+                    state.clear_pending()
+                elif long_gap:
+                    # The loop itself stalled between two valid readings (no poll
+                    # returned None). Treat it like a stale gap so pre-gap partial
+                    # confirmations and re-arm counts cannot combine with this
+                    # sample, while confirmed armed state for the same ship stays.
+                    state.clear_pending()
+                    gap_txt = f" of {gap:.1f}s" if gap is not None else ""
+                    con.info(f"Telemetry gap{gap_txt} between readings; "
+                             "pending confirmations cleared.")
+                    next_tray_refresh = now_wall + cfg.status_interval_s
                     if tray is not None:
                         tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
                 if pending_baseline or last_entity != sample.entity:
                     if last_entity and last_entity != sample.entity:
                         con.info(f"Player ship entity changed: 0x{last_entity:X} -> 0x{sample.entity:X}; "
                                  "thresholds re-baselined silently")
+                        # Confirmed ship change: old-ship speech that has not
+                        # started, its toast and threshold highlights must not
+                        # leak onto the new ship.
+                        _discard_combat_speech()
+                        _clear_hud_alerts()
                     state.baseline(sample.ratio, hull_ratio=sample.hull_ratio)
                     last_entity = sample.entity
                     pending_baseline = False
@@ -5329,13 +5675,19 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                                   category=ann.category)
                 if hud is not None:
                     hud.update(sample, state, tracker.live_status if tracker is not None else None)
-                if did_baseline and tray is not None:
-                    tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
+                if did_baseline:
+                    next_tray_refresh = now_wall + cfg.status_interval_s
+                    if tray is not None:
+                        tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
+                # Tray refresh is independent of the console status line so the
+                # tray keeps tracking valid readings even with status_line false.
+                if now_wall >= next_tray_refresh:
+                    next_tray_refresh = now_wall + cfg.status_interval_s
+                    if tray is not None:
+                        tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
                 if cfg.status_line and now_wall >= next_status_print:
                     next_status_print = now_wall + cfg.status_interval_s
                     con.info(format_status_line(sample, tracker, state))
-                    if tray is not None:
-                        tray.set_status(f"Shields {sample.ratio * 100:.1f}% - live")
                 if con.verbose:
                     con.debug(f"poll: shield={sample.ratio * 100:.2f}% hull="
                               f"{'n/a' if sample.hull_ratio is None else f'{sample.hull_ratio * 100:.2f}%'} "

@@ -92,7 +92,7 @@ The tray menu (shown whenever live mode runs without a console, or with
 |---|---|
 | `Shields 88.4% - live` | Disabled status line (shows what the tool is doing). |
 | **Test voice** | Speaks the first three callouts through the configured voice. |
-| **Voice picker...** | Opens the voice picker in its own console; saving a new voice switches live speech on the fly (no restart). Live monitoring, the HUD and existing speech keep running while the picker is open, and a failed switch keeps the previous working voice. |
+| **Voice picker...** | Opens the voice picker in its own console; saving a new voice switches live speech on the fly (no restart). Live monitoring, the HUD and existing speech keep running while the picker is open. The switch waits for the old voice's current line and queued speech to finish (so a confirmed alert is never cut off), a failed switch keeps the previous working voice, and quitting cancels a voice worker that is still loading or stalled mid-synthesis. |
 | **Move HUD...** | Makes the HUD panel draggable: drag it anywhere on screen (all monitors) with the left mouse button - the new spot is saved to `config.json` the moment you release. Right-click the panel (or the menu item, which now reads **Lock HUD position**) to lock it click-through again. |
 | **Reset HUD position** | Puts the panel back at `hud.anchor` + `hud.margin_x` / `hud.margin_y` and saves. |
 | **Open log file** | Opens `ed_shield_callout.log` / your `log_file` in Notepad. |
@@ -241,7 +241,11 @@ desktop shortcut fallback do the same thing from Python.
   silently only if shields start below `recovery_threshold - rearm_band` (e.g.
   locking at 60% arms "restored to 75%" and "fully restored", not 25/50). If
   hull is unreadable on the locking poll, the first valid hull reading quietly
-  sets the hull baseline.
+  sets the hull baseline. A confirmed ship or session change (`Loadout`,
+  `ShipyardSwap`, `Resurrect`, `Died`, entity change) also discards the old
+  ship's queued unspoken combat callouts and clears its toast and threshold
+  highlights before re-baselining; manual/test speech is kept. Exiting the game
+  clears the same before returning to searching.
 - **Bursts**: if one hit crosses several thresholds at once, only the lowest
   crossed threshold is announced (e.g. 100% -> 0% says "Shields offline. Take
   evasive maneuvers."; 95% -> 40% says "Shields 50 percent"). Hull works the
@@ -272,7 +276,18 @@ desktop shortcut fallback do the same thing from Python.
   important warning survives a busy speaker. The console still prints every
   line. Set `"drop_stale": false` to speak every queued line in FIFO order.
   All phrases are also pre-rendered into `tts/cache/` in the background after
-  launch, so once cached a callout starts playing immediately.
+  launch, so once cached a callout starts playing immediately. A live voice
+  switch waits until the old engine has finished its current line and drained
+  its queue, so pending critical announcements are preserved and two voices
+  never overlap. Each synthesis request gets a unique temporary WAV path (per
+  engine and request) and cache stores use unique `.part` staging files, so an
+  engine pre-rendering in the background can never overwrite or delete the
+  other engine's uncached alert; final cache keys stay stable. A forced close
+  cancels a stalled synthesis request (including background cache
+  pre-rendering) promptly instead of waiting out the synthesis timeout, cleans
+  up the worker/streams/temp file, and never caches a cancelled request;
+  `close(drain=True)` still lets already-playing and queued speech finish (up
+  to its timeout) before cancelling anything left over.
 - **Legacy shields-down callout**: `announce_down: true` still adds the old
   `down_phrase` at `<= down_epsilon` on top of threshold `0` (off by default;
   the `0%` entry in `thresholds`/`phrases` covers shields offline now).
@@ -298,10 +313,16 @@ verified. At startup the tool:
    ratio (`+0x698`). If FuelManager cannot be
    resolved but the DefenceSystem slab has exactly one valid candidate, it
    locks that one.
-5. Watches the official `Status.json` and the newest `Journal.*.log` for ship
-   changes, and periodically checks that the locked slots still belong to the
-   player. Any mismatch drops the lock and re-locks; ship changes also
-   re-baseline silently.
+5. Watches the official `Status.json` and the newest eligible `Journal.*.log`
+   for ship changes, and periodically checks that the locked slots still belong
+   to the player. Any mismatch drops the lock and re-locks; ship changes also
+   re-baseline silently. Journal tailing is cached per file: on rotation unread
+   complete lines at the end of the old journal are delivered before the new
+   journal's lines (in order, once), and a partial line is never joined across
+   files. Known archived journals are excluded before the newest journal is
+   selected, so touching an old archive's timestamp cannot hide a genuine new
+   journal; its historical events are never replayed, and a genuinely newer
+   journal is still picked up from its start without another write.
 
 > Note: `Status.json` and the Journal do not contain a shield percentage; the
 > `DefenceSystem` memory read is what makes percentage callouts possible.
@@ -423,7 +444,7 @@ accurate source is the player ship's `DefenceSystem` component inside
 | `tts.rate` | `-10..10`; for Kokoro maps to speed `1.0 + 0.05*rate` (+2 = 1.10 faster, -2 = 0.90 slower); for Piper to length scale `1.0 - 0.05*rate`. |
 | `tts.volume` | `0..100` output volume multiplier. |
 | `tts.drop_stale` | `true` (default): priority-aware queue - a newer announcement replaces only older queued lines it supersedes (e.g. countdown replaces countdown, shields offline clears queued shield warnings/countdowns) while critical alerts are never discarded; remaining queued lines play highest-priority first. `false`: speak every queued line in FIFO order. |
-| `display.status_line`, `display.status_interval_s` | Periodic status line (shields, hull, shield MJ, ShieldsUp, fuel, armed warning thresholds, armed recovery thresholds). |
+| `display.status_line`, `display.status_interval_s` | Periodic console status line (shields, hull, shield MJ, ShieldsUp, fuel, armed warning thresholds, armed recovery thresholds). The tray status icon still refreshes on `status_interval_s` when `status_line` is `false`. |
 | `hud.enabled` | Show the on-screen HUD overlay (default `true`; Windows only, Pillow is bundled). |
 | `hud.position` | `"anchor"` (default: place it with `hud.anchor` + margins) or `"free"` (place it at the exact `hud.x` / `hud.y` pixel saved by dragging). |
 | `hud.x`, `hud.y` | Top-left pixel of the panel when `hud.position` is `"free"` (default 0). May be negative for monitors left of / above the primary; the panel is always clamped inside the virtual desktop (all monitors). |
@@ -466,9 +487,13 @@ into the game, never takes focus and never intercepts clicks.
   strip. When announcements overlap, the toast for the most important warning
   stays up (shields offline > critical hull > shield warning > hull warning >
   recovery > countdown), so a later routine line cannot hide a critical alert.
-  At 0% the panel turns red and a persistent `SHIELDS OFFLINE` banner
-  stays up while shields are down (if threshold `0` is in `thresholds`, its
-  toast plays first and the banner follows).
+  Threshold highlights (shield tick, hull tick/red hull bar) update
+  independently of which toast wins the banner: an offline toast does not hide
+  a crossed hull tick, and vice versa. A ship/session change clears the toast
+  and highlights before the fresh baseline is drawn. At 0% the panel turns red
+  and a persistent `SHIELDS OFFLINE` banner stays up while shields are down (if
+  threshold `0` is in `thresholds`, its toast plays first and the banner
+  follows).
 - **Offline / no signal:** `OFFLINE` indicator and `0.0%` when shields are
   down. In live mode the top-right label shows the configured poll rate
   (`LIVE · 20 Hz`, or e.g. `LIVE · 10 Hz` when `poll_hz` is 10).
@@ -479,9 +504,14 @@ into the game, never takes focus and never intercepts clicks.
   state and the tray status says `Waiting for fresh ship telemetry`; old
   values are never shown as live and are never treated as 0%. In-progress
   confirmation counters are cleared so samples from before the gap cannot
-  combine with samples after it. When valid readings return, live updates
-  resume automatically and the log reports the recovery; a ship change during
-  the gap is re-baselined silently.
+  combine with samples after it. The same reset happens when the loop itself
+  stalls long enough between two valid readings without a missing poll: pending
+  confirmations are cleared and the log notes `Telemetry gap ...`, while
+  confirmed armed thresholds for the same ship stay put and the HUD does not
+  switch to searching. When valid readings return, live updates resume
+  automatically and the log reports the recovery; a ship change during the gap
+  is re-baselined silently. The tray status keeps refreshing on
+  `status_interval_s` even when `display.status_line` is off.
 
 By default (`hud.hide_when_unfocused: true`) the overlay only shows while
 Elite Dangerous is the foreground window and hides as soon as you alt-tab or
@@ -553,10 +583,13 @@ tts/
   auditions them.
 - **How it runs**: `ed_shield_callout.py` starts one worker process at launch
   (~1.5-2 s model load). Each announcement is synthesized to a temporary WAV in
-  `%TEMP%\ed_shield_callout_tts` and played via Windows `winsound`, then the
-  temp file is deleted. Announcements are handled on a background thread so
-  memory polling never stalls; synthesis takes roughly 1.5-2 s per sentence on
-  a typical CPU.
+  `%TEMP%\ed_shield_callout_tts` (a distinct filename per engine and request)
+  and played via Windows `winsound`, then the temp file is deleted.
+  Announcements are handled on a background thread so memory polling never
+  stalls; synthesis takes roughly 1.5-2 s per sentence on a typical CPU. On
+  quit, speech already playing and queued drains for up to 8 s; any stalled
+  synthesis or background pre-render left at that point is cancelled promptly
+  and its worker process is terminated.
 - **Pre-render cache**: every configured callout (shield warnings + hull alerts
   + recovery lines) is synthesized once in the background after launch and
   stored in `tts/cache/` keyed by engine, voice, speed, volume and text. On the
@@ -564,6 +597,8 @@ tts/
   they are loaded straight from disk and playback starts instantly with no
   synthesis delay.
   Live announcements always take priority over background pre-rendering.
+  Cache files are written through unique `.part` staging names and atomically
+  renamed, so concurrent/background renders of the same phrase cannot collide.
   Deleting `tts/cache/` is safe - it rebuilds itself.
 - **Fast countdowns**: warnings from 10% down to 0% can fire several times per
   second during a burst. `tts.drop_stale` (default `true`) keeps the speaker
@@ -720,7 +755,9 @@ for the system default. It is not used by default.
   soon as valid readings return; a couple of missed polls do not cause any
   flicker. Also check the status line / `--verbose` log for lock messages.
 - **Announcement is cut off when you exit**: `Ctrl+C` / tray **Quit** drains
-  the speech queue for up to 8 seconds on shutdown.
+  the speech queue for up to 8 seconds on shutdown; after that, any stalled
+  synthesis or background pre-render is cancelled promptly instead of waiting
+  for the worker's synthesis timeout.
 - **Nothing seems to happen after double-clicking `ED-Shield-Callout.exe`**:
   that's expected - it has no window. Look for the shield icon in the system
   tray (click the `^` overflow arrow if Windows hides it), and check
@@ -744,23 +781,53 @@ for the system default. It is not used by default.
 ## Tests (no game required)
 
 ```powershell
-python -m unittest -v test_ed_shield_callout.py test_stability_1_5_5.py
+python -B -m unittest -v test_ed_shield_callout test_stability_1_5_5 test_callout_followup test_callout_edge_cases
 python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --no-tts
 ```
 
+Together the four unit-test files contain **206 offline tests**: 100 in
+`test_ed_shield_callout.py`, 94 in `test_stability_1_5_5.py`, 9 in
+`test_callout_followup.py` (the follow-up suite originally run against commit
+`8ffcd55`) and 3 in `test_callout_edge_cases.py` (the edge-case follow-up
+suite).
+
 `test_stability_1_5_5.py` is the v1.5.5 stability/reliability regression suite
-(65 tests): failed StatusManager reads (MemoryReadError) without a crash and
+(94 tests): failed StatusManager reads (MemoryReadError) without a crash and
 with cache reacquisition, priority-aware speech queue with a busy worker
 (simultaneous shields-offline + hull warning, rapid 10..1,0 countdown, hull
 100->4, recovery during pending critical hull warnings), single-sample rearm
 rejection for shields/hull/recovery/shields-down, telemetry freshness
 (1-2 missed polls tolerated, 30 s gap -> HUD/tray leave live, auto recovery,
-ship change re-baseline), non-blocking voice picker with a 30 s simulated
-session while monitoring/HUD/announcements/tray keep running, direct
-VoicePickerProcess / SpeechEngineLoader tests, journal caching
-(append/rotation/truncation/replacement), HUD poll-rate label, toast priority,
-config backwards compatibility and clean shutdown.
+long stall between two valid readings only clears pending confirmations, ship
+change re-baseline), non-blocking voice picker with a 30 s simulated session
+while monitoring/HUD/announcements/tray keep running, direct VoicePickerProcess
+/ SpeechEngineLoader tests, journal caching (append/rotation/truncation/
+replacement; old complete tail delivered before the new header and partial
+lines never joined across files; archived journals excluded from newest-
+candidate selection even when touched newer, skipped instead of replayed when
+the active journal disappears, repeated scans stay quiet, normal rotation still
+delivers the old tail first, and a recreated active or genuinely newer journal
+is still picked up from its start without needing another write), HUD
+poll-rate label, toast priority and independent threshold highlights,
+config backwards compatibility and clean shutdown. Follow-up regressions cover a
+deferred voice switch that preserves a busy speaker's current and queued
+critical lines until it drains (and keeps the working engine if the new one
+fails), clearing queued combat speech/toasts/highlights on ship, journal-session
+and game-exit changes while preserving manual speech, tray status refresh with
+`display.status_line` false, prompt cancellation of Kokoro and SAPI worker
+startup, unique temporary WAV paths per engine/request, unique concurrent
+cache `.part` staging files, forced-close cancellation of stalled speech/SAPI/
+cache-pre-render synthesis without caching or leaving temp files, and
+normal draining of playing/queued speech on `close(drain=True)`.
+
+`test_callout_followup.py` adds 9 end-to-end simulated live-loop checks for the
+same behaviours (including switching voices while an offline alert is still
+queued, rotation ordering, and cancelling a worker that never becomes ready).
+`test_callout_edge_cases.py` adds 3 offline checks: missing active journal does
+not replay an older archive, an old voice's uncached output survives a new
+voice's overlapping pre-render, and forced `close(drain=False)` interrupts a
+stalled post-startup pre-render with an instantly terminable fake worker.
 
 The 100 unit tests in `test_ed_shield_callout.py` cover the Cobra XOR-float decoder, fuel/defence/status
 parsers, the threshold state machine (baseline, confirmation, burst crossing,

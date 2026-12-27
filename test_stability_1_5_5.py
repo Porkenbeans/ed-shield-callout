@@ -8,6 +8,7 @@ are simulated.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import contextlib
 import json
 import os
@@ -25,6 +26,7 @@ import test_ed_shield_callout as legacy
 _REAL_SLEEP = time.sleep
 _SHA = "b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae"
 _BUILD = esc.BUILD_PROFILES[_SHA]
+_OFFLINE = esc.DEFAULT_PHRASES["0"]
 
 
 def _default_state(**overrides):
@@ -557,6 +559,75 @@ class SpeechPriorityTests(unittest.TestCase):
                 release.set()
                 tts.close(drain=False)
 
+    def test_discard_pending_combat_keeps_playing_line_and_manual_speech(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tts = _BlockingTTS(td, drop_stale=False)
+            try:
+                tts.speak("blocker line", category=esc.ANNOUNCE_MANUAL)
+                self.assertTrue(tts.started.wait(2.0))
+                self.assertTrue(tts.has_pending_speech())
+                tts.speak(_OFFLINE, category=esc.ANNOUNCE_CRITICAL_OFFLINE)
+                tts.speak("voice test", category=esc.ANNOUNCE_MANUAL)
+                tts.speak("Hull 75 percent.", category=esc.ANNOUNCE_HULL_WARNING)
+                self.assertEqual(tts.discard_pending_combat(), 2)
+                tts.release.set()
+                self.assertTrue(tts.wait_drained(timeout=5.0))
+                self.assertFalse(tts.has_pending_speech())
+                self.assertEqual(tts.spoken, ["blocker line", "voice test"])
+            finally:
+                tts.release.set()
+                tts.close(drain=False)
+
+    def test_has_pending_speech_ignores_prerender_only_work(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tts = _BlockingTTS(td)
+            try:
+                with tts._cv:
+                    tts._busy = True
+                    tts._busy_is_speak = False
+                self.assertFalse(tts.has_pending_speech())
+                with tts._cv:
+                    tts._busy_is_speak = True
+                self.assertTrue(tts.has_pending_speech())
+                with tts._cv:
+                    tts._busy = False
+                    tts._busy_is_speak = False
+                    tts._pending.append(esc._PendingSpeech(
+                        _OFFLINE, esc.ANNOUNCE_CRITICAL_OFFLINE, 100, 1))
+                self.assertTrue(tts.has_pending_speech())
+            finally:
+                tts.close(drain=False)
+
+    def test_sapi_discard_pending_combat_keeps_playing_line_and_manual_speech(self) -> None:
+        tts = esc.SapiTts(voice="", log=lambda _m: None, drop_stale=False)
+        started = threading.Event()
+        release = threading.Event()
+        spoken: list[str] = []
+
+        def fake_sync(text: str) -> bool:
+            spoken.append(text)
+            if len(spoken) == 1:
+                started.set()
+                release.wait(timeout=5.0)
+            return True
+
+        tts._speak_sync = fake_sync  # type: ignore[method-assign]
+        try:
+            tts.speak("blocker", category=esc.ANNOUNCE_MANUAL)
+            self.assertTrue(started.wait(2.0))
+            self.assertTrue(tts.has_pending_speech())
+            tts.speak(_OFFLINE, category=esc.ANNOUNCE_CRITICAL_OFFLINE)
+            tts.speak("voice test", category=esc.ANNOUNCE_MANUAL)
+            tts.speak("Hull 75 percent.", category=esc.ANNOUNCE_HULL_WARNING)
+            self.assertEqual(tts.discard_pending_combat(), 2)
+            release.set()
+            self.assertTrue(tts.wait_drained(timeout=5.0))
+            self.assertFalse(tts.has_pending_speech())
+            self.assertEqual(spoken, ["blocker", "voice test"])
+        finally:
+            release.set()
+            tts.close(drain=False)
+
 
 # ---------------------------------------------------------------------------
 # 5. Telemetry freshness tracker
@@ -612,6 +683,29 @@ class TelemetryFreshnessTests(unittest.TestCase):
         fr.reset()
         self.assertIsNone(fr.last_valid_at)
         self.assertFalse(fr.stale)
+
+    def test_long_gap_between_valid_readings_is_flagged_without_recovery(self) -> None:
+        fr = esc.TelemetryFreshness.for_poll_rate(20.0)
+        self.assertEqual(fr.mark_valid(10.0), (False, None))
+        self.assertFalse(fr.last_gap_long)
+        recovered, gap = fr.mark_valid(10.5)
+        self.assertEqual((recovered, gap), (False, 0.5))
+        self.assertFalse(fr.last_gap_long)
+        # 2 s between two valid samples with no missing poll in between.
+        recovered, gap = fr.mark_valid(12.5)
+        self.assertFalse(recovered)              # no stale -> not a recovery
+        self.assertAlmostEqual(gap, 2.0)
+        self.assertTrue(fr.last_gap_long)
+        self.assertFalse(fr.stale)
+        recovered, gap = fr.mark_valid(12.75)   # short gap clears the flag
+        self.assertFalse(recovered)
+        self.assertAlmostEqual(gap, 0.25)
+        self.assertFalse(fr.last_gap_long)
+        # Exactly at the timeout counts as long.
+        self.assertEqual(fr.mark_valid(13.75), (False, 1.0))
+        self.assertTrue(fr.last_gap_long)
+        fr.reset()
+        self.assertFalse(fr.last_gap_long)
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +849,59 @@ class HudPriorityAndLabelTests(unittest.TestCase):
         self.assertEqual(snap.toast_priority, 0)
         self.assertIsNone(snap.hull_hot)
         self.assertEqual(snap.poll_hz, 20.0)
+
+    def test_priority_blocked_toast_still_updates_indicator_highlights(self) -> None:
+        hud = esc.HudOverlay(self._cfg())
+        hud.toast(_OFFLINE, "warning", threshold=0.0,
+                  category=esc.ANNOUNCE_CRITICAL_OFFLINE)
+        # A lower-priority hull alert cannot replace the offline banner, but its
+        # crossed 50% tick must still light up.
+        hud.toast("Hull 50 percent. Retreat recommended.", "hull", hull_threshold=50.0,
+                  category=esc.ANNOUNCE_CRITICAL_HULL)
+        snap = hud._snapshot()
+        self.assertEqual(snap.toast_text, _OFFLINE)
+        self.assertEqual(snap.hot_threshold, 0.0)
+        self.assertEqual(snap.hull_hot, 50.0)
+        # Same for a lower-priority shield warning while hull critical is showing.
+        hud2 = esc.HudOverlay(self._cfg())
+        hud2.toast("Hull 50 percent. Retreat recommended.", "hull", hull_threshold=50.0,
+                   category=esc.ANNOUNCE_CRITICAL_HULL)
+        hud2.toast("Warning, shields have dropped to 25 percent.", "warning",
+                   threshold=25.0, category=esc.ANNOUNCE_SHIELD_WARNING)
+        snap2 = hud2._snapshot()
+        self.assertEqual(snap2.toast_text, "Hull 50 percent. Retreat recommended.")
+        self.assertEqual(snap2.hull_hot, 50.0)
+        self.assertEqual(snap2.hot_threshold, 25.0)
+
+    def test_clear_combat_alerts_clears_banner_and_highlights_but_stays_live(self) -> None:
+        hud = esc.HudOverlay(self._cfg())
+        state = _default_state()
+        state.baseline(1.0, hull_ratio=1.0)
+        sample = esc.ShieldSample(ratio=0.0, hull_ratio=0.49, shield_max_mj=1000.0,
+                                  hull_max=1500.0, entity=1, slot_addr=2,
+                                  timestamp=0.0)
+        hud.update(sample, state, None)
+        hud.toast(_OFFLINE, "warning", threshold=0.0,
+                  category=esc.ANNOUNCE_CRITICAL_OFFLINE)
+        hud.toast("Hull 50 percent. Retreat recommended.", "hull", hull_threshold=50.0,
+                  category=esc.ANNOUNCE_CRITICAL_HULL)
+        hud.clear_combat_alerts()
+        snap = hud._snapshot()
+        self.assertEqual(snap.mode, "live")
+        self.assertEqual(snap.ratio, 0.0)
+        self.assertEqual(snap.toast_text, "")
+        self.assertEqual(snap.toast_kind, "")
+        self.assertEqual(snap.toast_priority, 0)
+        self.assertEqual(snap.toast_started, 0.0)
+        self.assertEqual(snap.toast_until, 0.0)
+        self.assertIsNone(snap.hot_threshold)
+        self.assertIsNone(snap.hull_hot)
+        # A fresh routine toast is accepted immediately once the old one was cleared.
+        hud.toast("Shields 75 percent", "warning", threshold=75.0,
+                  category=esc.ANNOUNCE_SHIELD_WARNING)
+        snap = hud._snapshot()
+        self.assertEqual(snap.toast_text, "Shields 75 percent")
+        self.assertEqual(snap.hot_threshold, 75.0)
 
 
 class ConfigCompatibilityTests(unittest.TestCase):
@@ -944,6 +1091,233 @@ class JournalCachingTests(unittest.TestCase):
             w._journal_next_scan = time.monotonic() - 1.0
             self.assertEqual(w.poll_journal(), [])
             self.assertEqual(calls, 1)
+
+    def test_rotation_drops_old_partial_instead_of_joining_it_to_new_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old = d / "Journal.2026-01-01.log"
+            new = d / "Journal.2026-01-02.log"
+            old.write_bytes(self._event("Startup"))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            # An unfinished record at the end of the old journal must not be
+            # completed with bytes from the new journal.
+            with old.open("ab") as stream:
+                stream.write(b'{"event":"PartialSwap"}')
+            new.write_bytes(b'\n' + self._event("Fileheader"))
+            st = d.stat()
+            os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events], ["Fileheader"])
+            self.assertEqual(w._journal_path, new)
+            # Nothing is delivered from the unfinished old line or replayed.
+            self.assertEqual(w.poll_journal(), [])
+
+    def test_rotation_after_old_file_disappears_reads_new_from_start(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old = d / "Journal.2026-01-01.log"
+            new = d / "Journal.2026-01-02.log"
+            old.write_bytes(self._event("Startup"))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            old.unlink()
+            new.write_bytes(self._event("ShipyardSwap") + self._event("Fileheader"))
+            st = d.stat()
+            os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events], ["ShipyardSwap", "Fileheader"])
+            self.assertEqual(w._journal_path, new)
+            self.assertEqual(w.poll_journal(), [])
+
+    def test_missing_active_journal_skips_archive_until_a_newer_journal_appears(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            archived = d / "Journal.001.log"
+            active = d / "Journal.002.log"
+            archived.write_bytes(self._event("Died") + self._event("Loadout"))
+            active.write_bytes(self._event("Fileheader"))
+            os.utime(archived, (1700000000, 1700000000))
+            os.utime(active, (1700000010, 1700000010))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            active.unlink()
+            # Only an older archive remains: never replay its historical events.
+            self.assertEqual(w.poll_journal(), [])
+            st = d.stat()
+            os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            self.assertEqual(w.poll_journal(), [])   # repeated scans stay quiet
+            # A genuinely newer journal is still picked up from its start.
+            new = d / "Journal.003.log"
+            new.write_bytes(self._event("Fileheader") + self._event("Resurrect"))
+            os.utime(new, (1700000020, 1700000020))
+            self.assertEqual([e["event"] for e in w.poll_journal()],
+                             ["Fileheader", "Resurrect"])
+            self.assertEqual(w._journal_path, new)
+            self.assertEqual(w.poll_journal(), [])
+
+    def test_recreated_active_journal_after_archive_skip_reads_from_start(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            archived = d / "Journal.001.log"
+            active = d / "Journal.002.log"
+            archived.write_bytes(self._event("Died"))
+            active.write_bytes(self._event("Fileheader"))
+            os.utime(archived, (1700000000, 1700000000))
+            os.utime(active, (1700000010, 1700000010))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            active.unlink()
+            self.assertEqual(w.poll_journal(), [])   # older archive skipped
+            active.write_bytes(self._event("Resurrect"))
+            os.utime(active, (1700000015, 1700000015))
+            self.assertEqual([e["event"] for e in w.poll_journal()], ["Resurrect"])
+            self.assertEqual(w.poll_journal(), [])
+
+    def test_archived_journal_touched_newer_does_not_hide_new_journal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            archived = d / "Journal.001.log"
+            active = d / "Journal.002.log"
+            archived.write_bytes(self._event("Died") + self._event("Loadout"))
+            active.write_bytes(self._event("Fileheader"))
+            os.utime(archived, (1700000000, 1700000000))
+            os.utime(active, (1700000010, 1700000010))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            self.assertEqual(w._journal_path, active)
+
+            active.unlink()
+            self.assertEqual(w.poll_journal(), [])
+            w._journal_next_scan = 0.0
+            self.assertEqual(w.poll_journal(), [])   # archive still skipped
+
+            new = d / "Journal.003.log"
+            new.write_bytes(self._event("Fileheader") + self._event("ShipyardSwap"))
+            os.utime(new, (1700000020, 1700000020))
+            # Touch only the archive so it outranks the genuine new journal.
+            os.utime(archived, (1700000030, 1700000030))
+            self.assertEqual(w._latest_journal(), new)
+            w._journal_next_scan = 0.0
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events], ["Fileheader", "ShipyardSwap"])
+            self.assertEqual(w._journal_path, new)
+            # No second write needed, and repeated forced scans deliver nothing
+            # from the newer archive or duplicate the new journal's events.
+            self.assertEqual(w.poll_journal(), [])
+            for _ in range(3):
+                w._journal_next_scan = 0.0
+                self.assertEqual(w.poll_journal(), [])
+            self.assertEqual(w._latest_journal(), new)
+
+    def test_multiple_archives_newer_than_new_journal_do_not_hide_or_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            archive1 = d / "Journal.001.log"
+            archive2 = d / "Journal.002.log"
+            active = d / "Journal.003.log"
+            archive1.write_bytes(self._event("Died"))
+            archive2.write_bytes(self._event("Loadout"))
+            active.write_bytes(self._event("Fileheader"))
+            os.utime(archive1, (1700000000, 1700000000))
+            os.utime(archive2, (1700000010, 1700000010))
+            os.utime(active, (1700000020, 1700000020))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            self.assertEqual(w._journal_path, active)
+
+            active.unlink()
+            self.assertEqual(w.poll_journal(), [])
+
+            new = d / "Journal.004.log"
+            new.write_bytes(self._event("Fileheader") + self._event("ShipyardSwap")
+                            + self._event("Resurrect"))
+            os.utime(new, (1700000030, 1700000030))
+            # Both archived journals are artificially newer than the new one.
+            os.utime(archive1, (1700000050, 1700000050))
+            os.utime(archive2, (1700000040, 1700000040))
+            self.assertEqual(w._latest_journal(), new)
+            w._journal_next_scan = 0.0
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events],
+                             ["Fileheader", "ShipyardSwap", "Resurrect"])
+            self.assertEqual(w._journal_path, new)
+            for _ in range(3):
+                self.assertEqual(w.poll_journal(), [])
+                w._journal_next_scan = 0.0
+            self.assertEqual(w.poll_journal(), [])
+            self.assertEqual(w._latest_journal(), new)
+
+    def test_rotation_after_archive_touched_newer_delivers_old_tail_then_new(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            archived = d / "Journal.001.log"
+            active = d / "Journal.002.log"
+            archived.write_bytes(self._event("Died"))
+            active.write_bytes(self._event("Fileheader"))
+            os.utime(archived, (1700000000, 1700000000))
+            os.utime(active, (1700000010, 1700000010))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            # Unread complete tail in the old journal before rotation.
+            with open(active, "ab") as fh:
+                fh.write(self._event("ShieldState"))
+            os.utime(active, (1700000015, 1700000015))
+            new = d / "Journal.003.log"
+            new.write_bytes(self._event("Fileheader") + self._event("ShipyardSwap"))
+            os.utime(new, (1700000020, 1700000020))
+            os.utime(archived, (1700000090, 1700000090))   # archive now newest
+            w._journal_next_scan = 0.0
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events],
+                             ["ShieldState", "Fileheader", "ShipyardSwap"])
+            self.assertEqual(w._journal_path, new)
+            self.assertEqual(w.poll_journal(), [])
+
+            # Rotate again after both old journals are touched only newer.
+            with open(new, "ab") as fh:
+                fh.write(self._event("HullDamage"))
+            os.utime(new, (1700000025, 1700000025))
+            newer = d / "Journal.004.log"
+            newer.write_bytes(self._event("Fileheader") + self._event("Resurrect"))
+            os.utime(newer, (1700000030, 1700000030))
+            os.utime(archived, (1700000100, 1700000100))
+            os.utime(active, (1700000095, 1700000095))
+            w._journal_next_scan = 0.0
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events],
+                             ["HullDamage", "Fileheader", "Resurrect"])
+            self.assertEqual(w._journal_path, newer)
+            w._journal_next_scan = 0.0
+            self.assertEqual(w.poll_journal(), [])
+
+    def test_recreated_active_journal_reads_from_start_even_when_archive_is_newer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            archived = d / "Journal.001.log"
+            active = d / "Journal.002.log"
+            archived.write_bytes(self._event("Died") + self._event("Loadout"))
+            active.write_bytes(self._event("Fileheader"))
+            os.utime(archived, (1700000000, 1700000000))
+            os.utime(active, (1700000010, 1700000010))
+            w = esc.StatusWatcher(d)
+            self.assertEqual(w.poll_journal(), [])
+            active.unlink()
+            self.assertEqual(w.poll_journal(), [])
+            self.assertTrue(w._journal_active_gone)
+
+            # The archive is touched newer than the recreated active journal.
+            os.utime(archived, (1700000090, 1700000090))
+            active.write_bytes(self._event("Resurrect") + self._event("Loadout"))
+            os.utime(active, (1700000015, 1700000015))
+            w._journal_next_scan = 0.0
+            events = w.poll_journal()
+            self.assertEqual([e["event"] for e in events], ["Resurrect", "Loadout"])
+            self.assertEqual(w._journal_path, active)
+            self.assertFalse(w._journal_active_gone)
+            for _ in range(2):
+                w._journal_next_scan = 0.0
+                self.assertEqual(w.poll_journal(), [])
 
 
 # ---------------------------------------------------------------------------
@@ -1313,6 +1687,70 @@ class LiveHarness:
         return h.result
 
 
+class _ControlledTTS(_BlockingTTS):
+    """Real Piper priority queue whose first line blocks until released."""
+
+    def __init__(self, harness: LiveHarness, *, hold_first: bool = True):
+        super().__init__(harness.dir, drop_stale=harness.cfg.tts_drop_stale)
+        self.h = harness
+        self._hold_first = hold_first and not harness.tts_instances
+        self.close_times: list[float] = []
+        if not self._hold_first:
+            self.release.set()
+
+    def prewarm(self) -> bool:
+        if self._hold_first:
+            self.speak("Previous line", category=esc.ANNOUNCE_MANUAL)
+            return self.started.wait(2.0)
+        return True
+
+    def prerender(self, phrases) -> None:
+        pass
+
+    def close(self, drain: bool = True, timeout: float = 15.0) -> None:
+        self.close_times.append(self.h.clock.now)
+        super().close(drain=drain, timeout=timeout)
+
+
+class _HeadlessHud(esc.HudOverlay):
+    """Real HUD toast/indicator logic without creating a window."""
+
+    def __init__(self, harness, cfg, **kwargs):
+        super().__init__(cfg, **kwargs)
+
+    def start(self) -> bool:
+        return True
+
+
+class _RecordingHud(_HeadlessHud):
+    """HeadlessHud that keeps a snapshot per update for live-loop checks."""
+
+    def __init__(self, harness, cfg, **kwargs):
+        self.snapshots: list[tuple[int, esc.HudSnapshot]] = []
+        super().__init__(harness, cfg, **kwargs)
+
+    def update(self, sample, state, live) -> None:
+        super().update(sample, state, live)
+        self.snapshots.append((sample.entity, self._snapshot()))
+
+
+class _JournalEventWatcher(FakeWatcher):
+    """Emits one scripted journal event once the harness clock reaches its time."""
+
+    def __init__(self, harness, journal_dir=None):
+        super().__init__(harness, journal_dir)
+        self._sent = False
+
+    def poll_journal(self) -> list[dict]:
+        h = self.h
+        at = getattr(h, "journal_event_at", None)
+        if at is not None and not self._sent and h.clock.now >= at:
+            self._sent = True
+            h.journal_event_sent = True
+            return [dict(getattr(h, "journal_event", {"event": "Loadout"}))]
+        return []
+
+
 class LiveTelemetryLoopTests(unittest.TestCase):
     def test_missing_polls_stale_timeout_recovery_and_ship_change(self) -> None:
         def script(h: LiveHarness, idx: int, now: float):
@@ -1406,6 +1844,274 @@ class LiveTelemetryLoopTests(unittest.TestCase):
         alive = [t.name for t in threading.enumerate()
                  if t.name in ("tts-loader", "tts-retire")]
         self.assertEqual(alive, [])
+
+
+class LiveFollowupRegressionTests(unittest.TestCase):
+    """Follow-up v1.5.5 regressions: voice-switch/ship-change interactions,
+    session and game-exit cleanup, tray status with status_line off, stalls
+    between valid readings, and independent HUD indicators."""
+
+    def _controlled_factory(self, h: LiveHarness):
+        orig_fake = globals()["FakeTTS"]
+
+        def factory(label, **kw):
+            idx = len(h.tts_instances)
+            if idx == 0:
+                tts = _ControlledTTS(h, hold_first=True)
+                self.addCleanup(tts.release.set)
+                return tts
+            return orig_fake(label, **kw)
+
+        return factory
+
+    @staticmethod
+    def _test_line(cfg) -> str:
+        phrases = esc.make_state(cfg).all_phrases()[:3]
+        return " ".join(p if p.endswith((".", "!", "?")) else p + "." for p in phrases)
+
+    def test_tray_refresh_tracks_readings_through_stale_and_recovery_when_status_line_off(self) -> None:
+        def script(h: LiveHarness, i: int, now: float):
+            if i == 0:
+                return h.sample(1.0)
+            if now < 1005.0:
+                return None                       # missing polls -> stale at 1 s
+            if now < 1012.0:
+                return h.sample(0.25)
+            return h.sample(0.60)
+
+        h = LiveHarness(self, script, quit_at=1018.0)
+        h.clock.yield_s = 0
+        h.cfg = replace(h.cfg, status_line=False)
+        self.assertEqual(h.run(), 0)
+        log = h.log_text()
+
+        self.assertEqual(log.count("Telemetry stale for"), 1)
+        self.assertEqual(log.count("Telemetry recovered after"), 1)
+        self.assertRegex(log, r"Telemetry recovered after 5\.\ds; live updates resumed\.")
+        stale = [t for t, s in h.tray.statuses if s == "Waiting for fresh ship telemetry"]
+        self.assertEqual(len(stale), 1)
+        self.assertGreaterEqual(stale[0], 1000.95)
+        self.assertEqual([t for t, s in h.tray.statuses
+                          if 1001.2 <= t < 1004.9 and s.endswith("- live")], [])
+        # Recovery puts a live status back, and the periodic status_interval_s
+        # refresh keeps tracking later values even though console status is off.
+        self.assertTrue(any(t >= 1004.9 and "25.0%" in s and s.endswith("- live")
+                            for t, s in h.tray.statuses))
+        self.assertTrue(any(t >= 1014.9 and "60.0%" in s and s.endswith("- live")
+                            for t, s in h.tray.statuses))
+        self.assertEqual(h.hud.updates[-1][1], 0.60)
+
+    def test_long_gap_between_valid_readings_clears_pending_but_keeps_armed_state(self) -> None:
+        def script(h: LiveHarness, i: int, now: float):
+            if i == 0:
+                return h.sample(1.0)
+            if i <= 2:
+                return h.sample(0.74)             # confirm -> 75% warning, disarm 75
+            if i == 3:
+                h.clock.now += 2.0                # loop stall, no poll returns None
+                return h.sample(0.74)
+            if i <= 5:
+                return h.sample(0.80)             # confirmed repair re-arms 75
+            if i <= 7:
+                return h.sample(0.74)             # confirms 75 again
+            return h.sample(0.74)                 # stay below 75: no recovery line
+
+        h = LiveHarness(self, script, quit_at=1003.0)
+        self.assertEqual(h.run(), 0)
+        log = h.log_text()
+        self.assertEqual([a[0] for a in h.console.announcements],
+                         ["Shields 75 percent", "Shields 75 percent"])
+        self.assertLess(h.console.announcements[0][3], 1001.0)
+        self.assertGreater(h.console.announcements[1][3], 1002.2)
+        self.assertRegex(log, r"Telemetry gap of 2\.\ds between readings; "
+                              r"pending confirmations cleared\.")
+        self.assertEqual(log.count("pending confirmations cleared"), 1)
+        self.assertNotIn("Telemetry stale", log)
+
+    def test_ship_change_clears_real_hud_toast_and_threshold_highlights(self) -> None:
+        def script(h: LiveHarness, i: int, now: float):
+            if i == 0:
+                return h.sample(1.0)
+            if i <= 4:
+                return h.sample(0.0, hull=0.49)
+            return h.sample(1.0, entity=0xBBBB)
+
+        h = LiveHarness(self, script, quit_at=1002.0)
+        with mock.patch.dict(globals(), {"FakeHud": _RecordingHud}):
+            self.assertEqual(h.run(), 0)
+        hud = h.hud
+        self.assertIsInstance(hud, _RecordingHud)
+        old = [snap for ent, snap in hud.snapshots if ent == 0xAAAA and snap.ratio == 0.0]
+        self.assertTrue(old)
+        last_old = old[-1]
+        self.assertEqual(last_old.toast_text, _OFFLINE)
+        self.assertEqual(last_old.toast_priority,
+                         esc.ANNOUNCE_PRIORITY[esc.ANNOUNCE_CRITICAL_OFFLINE])
+        self.assertEqual(last_old.hot_threshold, 0.0)
+        self.assertEqual(last_old.hull_hot, 50.0)   # hull tick lit behind offline toast
+        new = [snap for ent, snap in hud.snapshots if ent == 0xBBBB]
+        self.assertTrue(new)
+        for snap in new:
+            self.assertEqual(snap.ratio, 1.0)
+            self.assertEqual(snap.mode, "live")
+            self.assertEqual(snap.toast_text, "")
+            self.assertEqual(snap.toast_priority, 0)
+            self.assertIsNone(snap.hot_threshold)
+            self.assertIsNone(snap.hull_hot)
+        self.assertEqual([a[0] for a in h.console.announcements],
+                         [_OFFLINE, esc.DEFAULT_HULL_PHRASES["50"]])
+
+    def test_voice_switch_defers_until_busy_old_voice_finishes_and_ship_change_purges_old_speech(self) -> None:
+        released = {"done": False}
+
+        def script(h: LiveHarness, i: int, now: float):
+            if i == 0:
+                return h.sample(1.0)
+            if now < 1002.0:
+                return h.sample(0.0)              # confirms offline on ship AAAA
+            if now >= 1002.5 and not released["done"]:
+                released["done"] = True
+                h.tts_instances[0].release.set()
+            if now < 1004.0:
+                return h.sample(1.0, entity=0xBBBB)
+            return h.sample(0.0, entity=0xBBBB)   # confirms offline on ship BBBB
+
+        h = LiveHarness(self, script, quit_at=1007.0)
+
+        def picker(harness, proc):
+            if proc.returncode is None and harness.clock.now >= 1000.98:
+                harness.set_saved_voice("bf_emma")
+                proc.returncode = 0
+
+        h.on_picker_poll = picker
+        default_actions = h.tray_actions
+        h.tray_actions = lambda ctx: "voice" if ctx.ticks == 6 else default_actions(ctx)
+        with mock.patch.dict(globals(), {"FakeTTS": self._controlled_factory(h)}):
+            self.assertEqual(h.run(), 0)
+        log = h.log_text()
+        old, new = h.tts_instances
+        self.assertIsInstance(old, _ControlledTTS)
+        self.assertTrue(released["done"])
+        # Old ship's confirmed offline line was announced, then purged by the
+        # ship change before it could start; only the manual blocker played.
+        self.assertEqual(old.spoken, ["Previous line"])
+        self.assertEqual([s[0] for s in new.spoken], [_OFFLINE])
+        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE, _OFFLINE])
+        # The voice switch waited until the old voice finished its current line.
+        self.assertEqual(len(old.close_times), 1)
+        self.assertGreaterEqual(old.close_times[0], 1002.5)
+        self.assertLess(old.close_times[0], 1003.5)
+        self.assertIn("Speech switched: Kokoro (open source) voice 'bf_emma'", log)
+        self.assertIn("Player ship entity changed: 0xAAAA -> 0xBBBB", log)
+        self.assertNotIn("keeping the previous speech engine", log)
+        new_closes = [t for t, label in h.close_log if label == "kokoro/bf_emma"]
+        self.assertTrue(new_closes and new_closes[0] >= 1006.9)
+        self.assertEqual([t.name for t in threading.enumerate()
+                          if t.name in ("tts-loader", "tts-retire")], [])
+
+    def test_failed_load_during_busy_old_voice_keeps_working_engine(self) -> None:
+        released = {"done": False}
+
+        def script(h: LiveHarness, i: int, now: float):
+            if i == 0:
+                return h.sample(1.0)
+            if now >= 1003.0 and not released["done"]:
+                released["done"] = True
+                h.tts_instances[0].release.set()
+            return h.sample(0.0)
+
+        def on_picker_poll(harness, proc):
+            if proc.returncode is None and harness.clock.now >= 1000.98:
+                harness.set_saved_voice("bf_emma")
+                proc.returncode = 0
+
+        h = LiveHarness(self, script, quit_at=1005.0, new_engine_ok=False,
+                        on_picker_poll=on_picker_poll)
+        default_actions = h.tray_actions
+        h.tray_actions = lambda ctx: "voice" if ctx.ticks == 6 else default_actions(ctx)
+        with mock.patch.dict(globals(), {"FakeTTS": self._controlled_factory(h)}):
+            self.assertEqual(h.run(), 0)
+        log = h.log_text()
+        old, failed = h.tts_instances
+        self.assertIsInstance(old, _ControlledTTS)
+        self.assertTrue(released["done"])
+        self.assertIn("The new voice could not start", log)
+        self.assertIn("keeping the previous speech engine", log)
+        self.assertNotIn("Speech switched:", log)
+        self.assertTrue(failed.closed)
+        # The busy engine kept playing; its queued confirmed alert was not cut.
+        self.assertEqual(old.spoken, ["Previous line", _OFFLINE])
+        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE])
+        self.assertEqual(len(old.close_times), 1)
+        self.assertGreaterEqual(old.close_times[0], 1004.9)
+
+    def test_journal_relock_clears_combat_toast_and_queued_speech_but_keeps_manual(self) -> None:
+        def script(h: LiveHarness, i: int, now: float):
+            if i == 0:
+                return h.sample(1.0)
+            if not getattr(h, "journal_event_sent", False):
+                return h.sample(0.0)
+            if not h.tts_instances[0].release.is_set():
+                h.tts_instances[0].release.set()
+            return h.sample(1.0)
+
+        h = LiveHarness(self, script, quit_at=1004.0)
+        h.journal_event_at = 1000.98
+        h.journal_event = {"event": "Loadout", "Ship": "Python", "ShipName": "Test"}
+        default_actions = h.tray_actions
+        h.tray_actions = lambda ctx: "test" if ctx.ticks == 8 else default_actions(ctx)
+        with mock.patch.dict(globals(), {
+            "FakeTTS": self._controlled_factory(h),
+            "FakeHud": _HeadlessHud,
+            "FakeWatcher": _JournalEventWatcher,
+        }):
+            self.assertEqual(h.run(), 0)
+        old = h.tts_instances[0]
+        self.assertIsInstance(old, _ControlledTTS)
+        log = h.log_text()
+        self.assertIn('Journal: Loadout (Python "Test") -> relocking, re-baselining', log)
+        # Offline was queued behind the busy manual line and the manual test
+        # line behind it: the journal relock drops only the combat line.
+        self.assertEqual(old.spoken, ["Previous line", self._test_line(h.cfg)])
+        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE])
+        snap = h.hud._snapshot()
+        self.assertEqual(snap.ratio, 1.0)
+        self.assertEqual(snap.mode, "live")
+        self.assertEqual(snap.toast_text, "")
+        self.assertIsNone(snap.hot_threshold)
+        self.assertIsNone(snap.hull_hot)
+
+    def test_game_exit_clears_queued_combat_speech_but_keeps_manual(self) -> None:
+        state = {"exit": False, "released": False}
+
+        def script(h: LiveHarness, i: int, now: float):
+            if not state["exit"]:
+                if i == 0:
+                    return h.sample(1.0)
+                if now >= 1001.0:
+                    state["exit"] = True
+                    return "exit"
+                return h.sample(0.0)
+            if not state["released"]:
+                state["released"] = True
+                h.tts_instances[0].release.set()
+            return h.sample(1.0)
+
+        h = LiveHarness(self, script, quit_at=1003.0)
+        default_actions = h.tray_actions
+        h.tray_actions = lambda ctx: "test" if ctx.ticks == 8 else default_actions(ctx)
+        with mock.patch.dict(globals(), {"FakeTTS": self._controlled_factory(h)}):
+            self.assertEqual(h.run(), 0)
+        old = h.tts_instances[0]
+        self.assertIsInstance(old, _ControlledTTS)
+        log = h.log_text()
+        self.assertIn("EliteDangerous64.exe exited (pid 4242).", log)
+        self.assertGreaterEqual(log.count("Attached: pid=4242"), 2)
+        self.assertEqual(old.spoken, ["Previous line", self._test_line(h.cfg)])
+        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE])
+        self.assertTrue(any(1000.95 <= t <= 1001.2 for t in h.hud.searching_times),
+                        h.hud.searching_times)
+        self.assertEqual(h.hud.updates[-1][1], 1.0)
 
 
 class LiveVoicePickerTests(unittest.TestCase):
@@ -1852,6 +2558,236 @@ class SpeechEngineLoaderTests(unittest.TestCase):
         self.assertIsNone(loader.take_engine())
         self.assertGreaterEqual(len(engine.close_calls), 1)
         self.assertEqual(engine.prerendered, [])
+
+    def test_peek_engine_exposes_ready_engine_without_consuming_it(self) -> None:
+        engine = _Engine()
+        loader = esc.SpeechEngineLoader(self._cfg(), phrases=["A"],
+                                        make_tts_fn=lambda c, log=None: engine)
+        loader.start()
+        self._wait(loader)
+        self.assertIs(loader.peek_engine(), engine)
+        self.assertIs(loader.peek_engine(), engine)      # still not consumed
+        self.assertIs(loader.take_engine(), engine)
+        self.assertIsNone(loader.peek_engine())
+        self.assertIsNone(loader.take_engine())
+
+    def test_cancel_interrupts_sapi_worker_startup_and_cleans_up(self) -> None:
+        engine = esc.SapiTts(voice="", log=lambda _m: None)
+        started = threading.Event()
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        with mock.patch.object(engine, "_reader", side_effect=lambda _p: started.set()), \
+                mock.patch.object(esc, "_powershell_exe", return_value="powershell.exe"), \
+                mock.patch.object(esc.subprocess, "Popen", return_value=proc):
+            loader = esc.SpeechEngineLoader(self._cfg(),
+                                            make_tts_fn=lambda *a, **kw: engine)
+            loader.start()
+            try:
+                self.assertTrue(started.wait(2.0), "SAPI worker never entered startup")
+            finally:
+                before = time.monotonic()
+                loader.cancel()
+                elapsed = time.monotonic() - before
+            self.assertLess(elapsed, 2.0, f"Cancel waited {elapsed:.2f}s for the startup wait")
+            self.assertTrue(loader.poll())
+            self.assertIsNone(loader.peek_engine())
+            self.assertIsNone(loader.take_engine())
+            self.assertTrue(proc.wait.called)            # fake worker was quit/waited
+            self.assertIsNone(engine._proc)
+            self.assertTrue(engine._closed)
+
+
+class TtsTempAndShutdownTests(unittest.TestCase):
+    """Unique synthesis temp files and cancellable stalled synthesis."""
+
+    def _stalled_piper(self, root: Path):
+        """PiperTts with an isolated temp dir and a fake running worker."""
+        with mock.patch.object(esc.tempfile, "gettempdir", return_value=str(root)):
+            engine = esc.PiperTts(
+                model_path=root / "fake.onnx", pylibs_dir=root,
+                worker_script=root / "worker.py", log=lambda _m: None,
+                cache_dir=root / "cache")
+        accepted = threading.Event()
+        proc = mock.Mock(stdout=None)
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        proc.stdin.flush.side_effect = accepted.set
+        engine._proc = proc
+        return engine, accepted
+
+    def test_temp_wav_paths_unique_across_engines_and_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a = _BlockingTTS(td)
+            b = _BlockingTTS(td)
+            try:
+                a_paths = [a._next_wav_path(), a._next_wav_path()]
+                b_paths = [b._next_wav_path(), b._next_wav_path()]
+                everything = a_paths + b_paths
+                self.assertEqual(len(set(everything)), 4)
+                self.assertTrue(all(p.suffix == ".wav" for p in everything))
+                self.assertEqual(a_paths[0].parent, a._tmp_dir)
+                self.assertEqual(b_paths[0].parent, b._tmp_dir)
+                self.assertNotEqual(a_paths[0], b_paths[0])
+            finally:
+                a.close(drain=False)
+                b.close(drain=False)
+
+    def test_concurrent_cache_stores_use_distinct_part_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            a = _BlockingTTS(td)
+            b = _BlockingTTS(td)
+            try:
+                phrase = "Shields 75 percent"
+                self.assertEqual(a.cache_key(phrase), b.cache_key(phrase))
+                src_a = root / "a.wav"
+                src_b = root / "b.wav"
+                src_a.write_bytes(b"A" * 120)
+                src_b.write_bytes(b"B" * 120)
+                barrier = threading.Barrier(2)
+                lock = threading.Lock()
+                parts: list[Path] = []
+                real_copy = esc.shutil.copyfile
+
+                def synchronized_copy(src, dst):
+                    real_copy(src, dst)
+                    with lock:
+                        parts.append(Path(dst))
+                    barrier.wait(timeout=3.0)
+
+                results: list[Path | None] = [None, None]
+
+                def store(index: int, src: Path) -> None:
+                    results[index] = a._store_cache(phrase, src)
+
+                # Both stores pause after writing their staging file, so a
+                # shared .part path would collide when they try to replace.
+                with mock.patch.object(esc.shutil, "copyfile",
+                                       side_effect=synchronized_copy):
+                    threads = [threading.Thread(target=store, args=(0, src_a)),
+                               threading.Thread(target=store, args=(1, src_b))]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(timeout=5.0)
+                self.assertTrue(all(not thread.is_alive() for thread in threads))
+                expected = a.cache_path_for(phrase)
+                self.assertEqual(results, [expected, expected])
+                self.assertEqual(len(parts), 2)
+                self.assertEqual(len(set(parts)), 2)
+                self.assertTrue(all(p.name.endswith(".part") for p in parts))
+                self.assertEqual(list((root / "cache").glob("*.part")), [])
+                self.assertIn(expected.read_bytes(), (b"A" * 120, b"B" * 120))
+            finally:
+                a.close(drain=False)
+                b.close(drain=False)
+
+    def test_forced_close_cancels_stalled_synthesis_without_caching(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            engine, accepted = self._stalled_piper(root)
+            self.addCleanup(engine.close, drain=False)
+            with mock.patch.object(esc.subprocess, "Popen",
+                                   side_effect=AssertionError("Unexpected worker")):
+                engine.prerender(["Shields 75 percent"])
+                self.assertTrue(accepted.wait(2.0), "Fake worker got no request")
+                closing = threading.Thread(target=engine.close,
+                                           kwargs={"drain": False}, daemon=True)
+                closing.start()
+                try:
+                    closing.join(timeout=2.0)
+                    self.assertFalse(closing.is_alive(),
+                                     "Forced close still waits for stalled synthesis")
+                finally:
+                    engine._done.set()       # late reply after cancellation
+                    closing.join(timeout=5.0)
+            self.assertIsNone(engine._proc)
+            self.assertIsNone(engine.cached_path("Shields 75 percent"))
+            self.assertEqual(list(engine._tmp_dir.glob("*")), [])
+            self.assertFalse(engine.has_pending_speech())
+
+    def test_forced_close_cancels_stalled_speech_synthesis_without_caching(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            engine, accepted = self._stalled_piper(root)
+            self.addCleanup(engine.close, drain=False)
+            results: list[bool] = []
+            speaker = threading.Thread(
+                target=lambda: results.append(engine._speak_sync("Shields 75 percent")),
+                daemon=True)
+            with mock.patch.object(esc.subprocess, "Popen",
+                                   side_effect=AssertionError("Unexpected worker")):
+                speaker.start()
+                self.assertTrue(accepted.wait(2.0), "Fake worker got no request")
+                closing = threading.Thread(target=engine.close,
+                                           kwargs={"drain": False}, daemon=True)
+                closing.start()
+                try:
+                    closing.join(timeout=2.0)
+                    self.assertFalse(closing.is_alive(),
+                                     "Forced close still waits for stalled speech synthesis")
+                finally:
+                    engine._done.set()
+                    closing.join(timeout=5.0)
+                    speaker.join(timeout=5.0)
+            self.assertEqual(results, [False])
+            self.assertFalse(speaker.is_alive())
+            self.assertIsNone(engine._proc)
+            self.assertIsNone(engine.cached_path("Shields 75 percent"))
+            self.assertEqual(list(engine._tmp_dir.glob("*")), [])
+
+    def test_forced_close_cancels_stalled_sapi_synthesis(self) -> None:
+        engine = esc.SapiTts(voice="", log=lambda _m: None, drop_stale=False)
+        self.addCleanup(engine.close, drain=False)
+        accepted = threading.Event()
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        proc.stdout = mock.Mock()
+        proc.stdin = mock.Mock()
+        proc.stdin.flush.side_effect = accepted.set
+        engine._proc = proc
+        with mock.patch.object(engine, "_speak_oneshot",
+                               side_effect=AssertionError("one-shot fallback during shutdown")):
+            engine.speak("Shields 75 percent", category=esc.ANNOUNCE_CRITICAL_OFFLINE)
+            self.assertTrue(accepted.wait(2.0), "Fake SAPI worker got no request")
+            closing = threading.Thread(target=engine.close,
+                                       kwargs={"drain": False}, daemon=True)
+            closing.start()
+            try:
+                closing.join(timeout=2.0)
+                self.assertFalse(closing.is_alive(),
+                                 "Forced SAPI close still waits for stalled synthesis")
+            finally:
+                engine._done.set()
+                closing.join(timeout=5.0)
+        self.assertIsNone(engine._proc)
+        self.assertTrue(engine._closed)
+        self.assertFalse(engine.has_pending_speech())
+
+    def test_drain_close_finishes_playing_and_queued_speech(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tts = _BlockingTTS(td, drop_stale=False)
+            try:
+                tts.speak("blocker line", category=esc.ANNOUNCE_MANUAL)
+                self.assertTrue(tts.started.wait(2.0))
+                tts.speak("voice test", category=esc.ANNOUNCE_MANUAL)
+                closing = threading.Thread(
+                    target=lambda: tts.close(drain=True, timeout=5.0), daemon=True)
+                closing.start()
+                time.sleep(0.15)
+                self.assertTrue(closing.is_alive(),
+                                "Draining close cut off active/queued speech")
+                tts.release.set()
+                closing.join(timeout=5.0)
+                self.assertFalse(closing.is_alive())
+                self.assertEqual(tts.spoken, ["blocker line", "voice test"])
+            finally:
+                tts.release.set()
+                tts.close(drain=False)
 
 
 if __name__ == "__main__":

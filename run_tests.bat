@@ -11,8 +11,8 @@ if not defined PY (
   pause
   endlocal & exit /b 2
 )
-echo === 1/3 unit tests (offline memory layout + logic + v1.5.5 stability regressions) ===
-"%PY%" -m unittest test_ed_shield_callout.py test_stability_1_5_5.py
+echo === 1/3 unit tests (offline memory layout + logic + v1.5.5 + follow-up + edge regressions) ===
+"%PY%" -m unittest test_ed_shield_callout.py test_stability_1_5_5.py test_callout_followup.py test_callout_edge_cases.py
 if errorlevel 1 goto :fail
 echo.
 echo === 2/3 state machine dry runs: shields, then hull (expected shield: 75, 50, dropped-to-25, dropped-to-10, 9, dropped-to-5, offline, restored 25/50/75, fully restored; expected hull: 75, 50 retreat, 25, 10, 5) ===
