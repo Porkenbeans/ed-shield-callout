@@ -10,10 +10,10 @@ percentage is not in the Journal or Status.json; it lives in the player ship's
 This tool attaches to ``EliteDangerous64.exe`` with ``OpenProcess`` /
 ``ReadProcessMemory`` (no injection, no writes), locates the player's
 ``DefenceSystem`` through Cobra's 1-hop ``.data`` component pool, and
-announces warnings as shields drop ("shields have dropped to 25%" / "10%",
-countdown every percent down to 0% "shields offline, take evasive maneuvers"),
-recovery callouts as shields regenerate (25%, 50%, 75%, 100%), and hull
-alerts as hull drops (75%, 50% "retreat recommended", 25%, 10%, 5%). An optional
+announces warnings as shields drop in 10% steps (90%, 80%, 70%, 60%, 50%, 40%,
+30%, 20%, 10% - "Shields are at 90 percent" and so on), recovery callouts as
+shields regenerate (25%, 50%, 75%, 100%), and hull alerts as hull drops in the
+same 10% steps (90% down to 10%, "Hull is at 90 percent" and so on). An optional
 click-through HUD overlay (``hud.enabled`` in config.json, or ``--hud``) mirrors
 the same state on screen: live shield %, MJ, hull, armed thresholds and toasts.
 
@@ -25,8 +25,8 @@ Usage:
     python ed_shield_callout.py                 live mode (attach to the game)
     python ed_shield_callout.py --diagnose      one-shot diagnostic dump
     python ed_shield_callout.py --once          print one locked shield reading
-    python ed_shield_callout.py --simulate 100,90,74*3,49*2,24*2
-    python ed_shield_callout.py --simulate-hull 100,74*2,49*2,24*2,9*2,4*2
+    python ed_shield_callout.py --simulate 100,89*2,79*2,69*2,59*2
+    python ed_shield_callout.py --simulate-hull 100,89*2,79*2,69*2
     python ed_shield_callout.py --test-tts      speak a test line through Kokoro/Piper and exit
     python ed_shield_callout.py --list-voices   list available Kokoro and Piper voices
     python ed_shield_callout.py --pick-voice    audition voices and save your favourite
@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
 APP_LICENSE = "GPL-3.0-or-later"
 APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
@@ -1033,7 +1033,7 @@ class ThresholdState:
     - Announces a threshold once when shields fall to or below it (after
       ``confirm_samples`` consecutive polls below it, to reject single-poll noise).
     - Re-arms a threshold only after shields recover above ``threshold + rearm_band``
-      percentage points (hysteresis, so hovering around 75% does not repeat).
+      percentage points (hysteresis, so hovering at a threshold does not repeat).
     - Baseline is silent: starting the tool mid-fight will not replay thresholds
       that are already below the current value.
     - If one hit crosses several thresholds at once, only the lowest (most
@@ -1060,9 +1060,10 @@ class ThresholdState:
     vice versa.
     """
 
-    def __init__(self, thresholds: tuple[float, ...] = (75.0, 50.0, 25.0), *,
+    def __init__(self, thresholds: tuple[float, ...] = (90.0, 80.0, 70.0, 60.0, 50.0,
+                                                       40.0, 30.0, 20.0, 10.0), *,
                  rearm_band: float = 2.0, confirm_samples: int = 2,
-                 phrase: str = "Shields {pct} percent",
+                 phrase: str = "Shields are at {pct} percent",
                  phrases: dict[float, str] | None = None,
                  recovery_thresholds: tuple[float, ...] = (),
                  recovery_phrase: str = "Shields restored to {pct} percent",
@@ -1070,7 +1071,7 @@ class ThresholdState:
                  announce_down: bool = False, down_phrase: str = "Shields down",
                  down_epsilon: float = 0.5,
                  hull_thresholds: tuple[float, ...] = (),
-                 hull_phrase: str = "Hull {pct} percent.",
+                 hull_phrase: str = "Hull is at {pct} percent",
                  hull_phrases: dict[float, str] | None = None):
         if not thresholds:
             raise ValueError("at least one threshold is required")
@@ -4420,30 +4421,33 @@ def _hull_phrase_threshold(state: ThresholdState, phrase: str) -> float | None:
 # ---------------------------------------------------------------------------
 
 DEFAULT_THRESHOLDS: tuple[float, ...] = (
-    75.0, 50.0, 25.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0,
+    90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0,
 )
 DEFAULT_PHRASES: dict[str, str] = {
-    "75": "Shields 75 percent",
-    "50": "Shields 50 percent",
-    "25": "Warning, shields have dropped to 25 percent.",
-    "10": "Warning, shields have dropped to 10 percent.",
-    "5": "Warning, shields have dropped to 5 percent.",
-    "0": "Shields offline. Take evasive maneuvers.",
+    "90": "Shields are at 90 percent",
+    "80": "Shields are at 80 percent",
+    "70": "Shields are at 70 percent",
+    "60": "Shields are at 60 percent",
+    "50": "Shields are at 50 percent",
+    "40": "Shields are at 40 percent",
+    "30": "Shields are at 30 percent",
+    "20": "Shields are at 20 percent",
+    "10": "Shields are at 10 percent",
 }
 DEFAULT_RECOVERY_THRESHOLDS: tuple[float, ...] = (25.0, 50.0, 75.0, 100.0)
 DEFAULT_RECOVERY_PHRASES: dict[str, str] = {
     "100": "Shields fully restored.",
 }
-DEFAULT_HULL_THRESHOLDS: tuple[float, ...] = (75.0, 50.0, 25.0, 10.0, 5.0)
-DEFAULT_HULL_PHRASE = "Hull {pct} percent."
-DEFAULT_HULL_PHRASES: dict[str, str] = {
-    "50": "Hull 50 percent. Retreat recommended.",
-}
+DEFAULT_HULL_THRESHOLDS: tuple[float, ...] = (
+    90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0,
+)
+DEFAULT_HULL_PHRASE = "Hull is at {pct} percent"
+DEFAULT_HULL_PHRASES: dict[str, str] = {}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "thresholds": list(DEFAULT_THRESHOLDS),
     "phrases": dict(DEFAULT_PHRASES),
-    "phrase": "Shields {pct} percent",
+    "phrase": "Shields are at {pct} percent",
     "recovery_thresholds": list(DEFAULT_RECOVERY_THRESHOLDS),
     "recovery_phrase": "Shields restored to {pct} percent.",
     "recovery_phrases": dict(DEFAULT_RECOVERY_PHRASES),
@@ -4601,7 +4605,7 @@ def parse_thresholds_text(text: str) -> list[float]:
 def _parse_threshold_list(raw: Any, key: str, lo: float, hi: float, *,
                           allow_empty: bool) -> tuple[float, ...]:
     if not isinstance(raw, list) or (not raw and not allow_empty):
-        example = "[75, 50, 25]" if not allow_empty else "[]"
+        example = "[90, 80, 70]" if not allow_empty else "[]"
         raise ConfigError(f"'{key}' must be a {'list' if allow_empty else 'non-empty list'} "
                           f"of percentages, e.g. {example}")
     out: list[float] = []
@@ -4621,7 +4625,7 @@ def _parse_phrase_map(raw: Any, key: str) -> dict[float, str]:
         return {}
     if not isinstance(raw, dict):
         raise ConfigError(f"'{key}' must be an object mapping percentage -> phrase, "
-                          'e.g. {"25": "Custom line for 25 percent"}')
+                          'e.g. {"80": "Shields are at 80 percent"}')
     out: dict[float, str] = {}
     for k, v in raw.items():
         try:
@@ -5956,26 +5960,22 @@ def run_test_tts(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-VOICE_PICKER_SAMPLE = ("Shields 75 percent. Shields 50 percent. "
-                       "Warning, shields have dropped to 25 percent.")
+VOICE_PICKER_SAMPLE = ("Shields are at 90 percent. Shields are at 80 percent. "
+                       "Shields are at 70 percent.")
 
 # One audition line per supported G2P language so each voice is heard with
 # text it is actually trained to speak (English for the af/am/bf/bm voices).
 VOICE_PICKER_SAMPLES: dict[str, str] = {
     "en-us": VOICE_PICKER_SAMPLE,
     "en-gb": VOICE_PICKER_SAMPLE,
-    "es": "Escudos al 75 por ciento. Escudos al 50 por ciento. "
-          "Advertencia, los escudos han bajado al 25 por ciento.",
-    "fr-fr": "Boucliers à 75 pour cent. Boucliers à 50 pour cent. "
-             "Alerte, les boucliers sont tombés à 25 pour cent.",
-    "hi": "ढाल 75 प्रतिशत। ढाल 50 प्रतिशत। चेतावनी, ढाल 25 प्रतिशत रह गई है।",
-    "it": "Scudi al 75 per cento. Scudi al 50 per cento. "
-          "Attenzione, gli scudi sono scesi al 25 per cento.",
-    "ja": "シールド75パーセント。シールド50パーセント。"
-          "警告、シールドが25パーセントまで低下しました。",
-    "pt-br": "Escudos a 75 por cento. Escudos a 50 por cento. "
-             "Aviso, os escudos caíram para 25 por cento.",
-    "cmn": "护盾百分之七十五。护盾百分之五十。警告，护盾已降至百分之二十五。",
+    "es": "Escudos al 90 por ciento. Escudos al 80 por ciento. Escudos al 70 por ciento.",
+    "fr-fr": "Boucliers à 90 pour cent. Boucliers à 80 pour cent. Boucliers à 70 pour cent.",
+    "hi": "ढाल 90 प्रतिशत पर है। ढाल 80 प्रतिशत पर है। ढाल 70 प्रतिशत पर है।",
+    "it": "Scudi al 90 per cento. Scudi al 80 per cento. Scudi al 70 per cento.",
+    "ja": "シールドは90パーセントです。シールドは80パーセントです。"
+          "シールドは70パーセントです。",
+    "pt-br": "Escudos a 90 por cento. Escudos a 80 por cento. Escudos a 70 por cento.",
+    "cmn": "护盾为百分之九十。护盾为百分之八十。护盾为百分之七十。",
 }
 
 
@@ -6566,7 +6566,7 @@ class _RawVersionAction(argparse.Action):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ed_shield_callout.py",
-        description="Speak Elite Dangerous shield percentages (75% / 50% / 25% ...) by reading "
+        description="Speak Elite Dangerous shield percentages (90% / 80% / 70% ...) by reading "
                     "the live shield ratio from the game process (read-only).",
     )
     parser.add_argument("--version", action=_RawVersionAction,
@@ -6575,10 +6575,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="config JSON path (default: config.json next to this script if present)")
     parser.add_argument("--simulate", metavar="VALUES",
                         help="offline state-machine simulation: comma-separated shield percentages; "
-                             "use value*N to repeat, e.g. \"100,90,80,74*3,49*2,24*2\"")
+                             "use value*N to repeat, e.g. \"100,89*2,79*2,69*2,59*2\"")
     parser.add_argument("--simulate-hull", metavar="VALUES",
                         help="offline hull-alert simulation: comma-separated hull percentages; "
-                             "use value*N to repeat, e.g. \"100,74*2,49*2,24*2,9*2,4*2\"")
+                             "use value*N to repeat, e.g. \"100,89*2,79*2,69*2\"")
     parser.add_argument("--speak", action="store_true",
                         help="with --simulate / --simulate-hull: actually speak announcements through TTS")
     parser.add_argument("--test-tts", action="store_true",
@@ -6614,7 +6614,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="suppress info/status lines (announcements are still printed)")
     parser.add_argument("--verbose", action="store_true", help="extra diagnostic logging")
     parser.add_argument("--thresholds", metavar="LIST",
-                        help="override thresholds in percent, e.g. \"90,75,50,25\"")
+                        help="override thresholds in percent, e.g. \"90,80,70,60,50\"")
     parser.add_argument("--confirm-samples", type=int, metavar="N",
                         help="override how many consecutive polls below a threshold are required")
     parser.add_argument("--log-file", metavar="PATH", help="append console output to a log file")

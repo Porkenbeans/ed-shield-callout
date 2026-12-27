@@ -44,8 +44,8 @@ class CalloutEdgeCases(unittest.TestCase):
     def test_old_voice_output_survives_new_voice_prerender(self):
         old = self.engine("af_bella")
         new = self.engine("bf_emma")
-        old_line = app.DEFAULT_PHRASES["0"]
-        new_line = app.DEFAULT_PHRASES["75"]
+        old_line = app.DEFAULT_PHRASES["10"]
+        new_line = app.DEFAULT_PHRASES["90"]
         old_bytes = b"old voice" * 12
         new_bytes = b"new voice" * 12
         played = []
@@ -81,7 +81,7 @@ class CalloutEdgeCases(unittest.TestCase):
         proc.stdin.flush.side_effect = accepted.set
         engine._proc = proc  # Worker is already running and accepts requests.
         with mock.patch.object(app.subprocess, "Popen", side_effect=AssertionError("Unexpected worker")):
-            engine.prerender(["Shields 75 percent"])
+            engine.prerender(["Shields are at 90 percent"])
             self.assertTrue(accepted.wait(2), "Mock did not receive a request")
             closing = threading.Thread(target=engine.close, kwargs={"drain": False}, daemon=True)
             closing.start()

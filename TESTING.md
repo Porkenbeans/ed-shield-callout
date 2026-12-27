@@ -9,12 +9,12 @@ layer 4 is the real end-to-end check in game.
 python -B -m unittest -v test_ed_shield_callout test_stability_1_5_5 test_callout_followup test_callout_edge_cases
 ```
 
-Expected: `OK` - 206 tests total: 100 tests in `test_ed_shield_callout.py`,
+Expected: `OK` - 208 tests total: 102 tests in `test_ed_shield_callout.py`,
 94 v1.5.5 stability/reliability regressions in `test_stability_1_5_5.py`,
 9 follow-up regressions in `test_callout_followup.py`, and 3 edge-case
 regressions in `test_callout_edge_cases.py` (failed StatusManager reads,
-priority speech queue under a busy worker, simultaneous shields-offline + hull
-warning retention, rapid countdown replacement, single-sample rearm rejection,
+priority speech queue under a busy worker, simultaneous low-shields warning +
+critical hull retention, rapid 90..10 decile cascade replacement, single-sample rearm rejection,
 telemetry freshness/stale/recovery and long-stall gap handling in a simulated
 live loop, non-blocking voice picker, deferred voice switching and worker-startup
 cancellation, journal caching/rotation ordering, archived-journal candidate
@@ -25,11 +25,14 @@ WAV/`.part` paths across overlapping engines and requests, forced-close
 cancellation of stalled synthesis without caching or leftover temp files, normal
 drain when requested, config compatibility, clean shutdown).
 
-The 100 tests cover the Cobra XOR-float codec, fuel/defence/
+The 102 tests cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
-burst crossing, hysteresis, shields-down, per-threshold warning phrases, the
-10%..0% countdown, the 25%/50%/75%/100% recovery callouts and their
-hysteresis, plus hull alerts: the 75/50/25/10/5 cascade, burst lowest-only,
+burst crossing, hysteresis, shields-down, per-threshold warning phrases,
+default 90/80/70/60/50/40/30/20/10 decile shield warnings and their hysteresis,
+burst to the lowest crossed level (10% when falling to 0%), custom 9..1/0
+countdown thresholds, and the 25%/50%/75%/100% recovery callouts and their
+hysteresis, plus hull alerts: the 90/80/70/60/50/40/30/20/10 cascade using
+"Hull is at N percent", burst lowest-only,
 confirmation, hysteresis and repair re-arm, silent/missing-ratio baseline,
 independent shield/hull state, custom phrases/disable and `--simulate-hull`),
 the memory reader against a synthetic image of the 4.5.0.2
@@ -55,51 +58,60 @@ pre-render priority, WAV cache reuse, cache key separation).
 ## 2. State machine dry run (no game, no audio)
 
 ```powershell
-python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
+python ed_shield_callout.py --simulate "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 ```
 
 Expected `>>> SPEAK:` lines exactly:
 
 | step | input | expected |
 |---|---|---|
-| 1 | 100 | `baseline (armed: 75, 50, 25, 10-0)` |
-| 3 | 74 | `"Shields 75 percent"` |
-| 5 | 49 | `"Shields 50 percent"` |
-| 7 | 24 | `"Warning, shields have dropped to 25 percent."` |
-| 9 | 9.5 | `"Warning, shields have dropped to 10 percent."` |
-| 11 | 8.5 | `"Shields 9 percent"` |
-| 13 | 4.5 | `"Warning, shields have dropped to 5 percent."` |
-| 15 | 0.0 | `"Shields offline. Take evasive maneuvers."` |
-| 17 | 25.0 | `"Shields restored to 25 percent."` |
-| 19 | 50.0 | `"Shields restored to 50 percent."` |
-| 21 | 75.0 | `"Shields restored to 75 percent."` |
-| 23 | 100.0 | `"Shields fully restored."` |
+| 1 | 100 | `baseline (armed: 90, 80, 70, 60, 50, 40, 30, 20, 10)` |
+| 3 | 89 | `"Shields are at 90 percent"` |
+| 5 | 79 | `"Shields are at 80 percent"` |
+| 7 | 69 | `"Shields are at 70 percent"` |
+| 9 | 59 | `"Shields are at 60 percent"` |
+| 11 | 49 | `"Shields are at 50 percent"` |
+| 13 | 39 | `"Shields are at 40 percent"` |
+| 15 | 29 | `"Shields are at 30 percent"` |
+| 17 | 19 | `"Shields are at 20 percent"` |
+| 19 | 9 | `"Shields are at 10 percent"` |
+| 20-21 | 0 | (silent by default; no 0% threshold configured) |
+| 23 | 25.0 | `"Shields restored to 25 percent."` |
+| 25 | 50.0 | `"Shields restored to 50 percent."` |
+| 27 | 75.0 | `"Shields restored to 75 percent."` |
+| 29 | 100.0 | `"Shields fully restored."` |
 
-The full countdown is visible with `--verbose`; useful extra checks:
-`--thresholds 90,50,10` (thresholds without phrase entries fall back to
-`"Shields {pct} percent"`), `--confirm-samples 1` (speaks on the first
-sample), and a config with `"recovery_thresholds": []` to confirm recovery
-callouts are silent.
+Useful extra checks: `--thresholds 90,80,50,10` (thresholds without phrase
+entries fall back to `"Shields are at {pct} percent"`), `--confirm-samples 1`
+(speaks on the first sample), a config with `"recovery_thresholds": []` to
+confirm recovery callouts are silent, and a config with `0` added to
+`thresholds` and `"0": "Shields offline. Take evasive maneuvers."` in `phrases`
+(or `"announce_down": true`) to confirm an explicit 0% line and its queue
+cleanup.
 
 Hull alerts dry run:
 
 ```powershell
-python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --no-tts
+python ed_shield_callout.py --simulate-hull "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2" --no-tts
 ```
 
 Expected `>>> SPEAK:` lines exactly:
 
 | step | input | expected |
 |---|---|---|
-| 1 | 100 | `baseline (armed: 75, 50, 25, 10, 5)` |
-| 3 | 74 | `"Hull 75 percent."` |
-| 5 | 49 | `"Hull 50 percent. Retreat recommended."` |
-| 7 | 24 | `"Hull 25 percent."` |
-| 9 | 9 | `"Hull 10 percent."` |
-| 11 | 4 | `"Hull 5 percent."` |
+| 1 | 100 | `baseline (armed: 90, 80, 70, 60, 50, 40, 30, 20, 10)` |
+| 3 | 89 | `"Hull is at 90 percent"` |
+| 5 | 79 | `"Hull is at 80 percent"` |
+| 7 | 69 | `"Hull is at 70 percent"` |
+| 9 | 59 | `"Hull is at 60 percent"` |
+| 11 | 49 | `"Hull is at 50 percent"` |
+| 13 | 39 | `"Hull is at 40 percent"` |
+| 15 | 29 | `"Hull is at 30 percent"` |
+| 17 | 19 | `"Hull is at 20 percent"` |
+| 19 | 9 | `"Hull is at 10 percent"` |
 
-Extra hull checks: `--simulate-hull "100,40*2"` announces only `"Hull 50
-percent. Retreat recommended."` (burst rule); a config with
+Extra hull checks: `--simulate-hull "100,49*2"` announces only `"Hull is at 50
+percent"` (burst rule); a config with
 `"hull_thresholds": []` prints the `hull callouts are disabled` header and
 stays silent; `"hull_phrase"` / `"hull_phrases"` overrides change the lines.
 
@@ -114,9 +126,9 @@ walks through the demo sequences (shields 100 -> 88 -> 74 -> 62 -> 49 -> 38 ->
 24 -> 18 -> 9 -> 4 -> 0 -> 12 -> 25 -> 50 -> 75 -> 100; hull 100 -> 90 -> 74 ->
 70 -> 50 -> 48 -> 24 -> 22 -> 10 -> 9 -> 5 -> 4 -> 40 -> 80 -> 100), showing
 amber cruising, red shield warning toasts, a red `HULL WARNING` toast at each
-hull level (50% says `HULL 50 PERCENT. RETREAT RECOMMENDED.`) with
-the hull bar turning red and the triggered hull tick lit, the `SHIELDS
-OFFLINE` banner at 0%, and cyan recovery toasts. It should never steal focus
+crossed hull level (e.g. `Hull is at 50 percent`) with the hull bar turning red
+and the triggered hull tick lit, the `SHIELDS OFFLINE` banner at 0%, and cyan
+recovery toasts. It should never steal focus
 or block clicks. `--hud-preview --no-hud` is rejected by design
 (`--hud-preview` forces the HUD on). In live mode the panel shows `SEARCHING
 FOR SHIP` until the game locks, then live values.
@@ -166,16 +178,16 @@ Live mode (tray icon):
 ```powershell
 python ed_shield_callout.py --list-voices
 python ed_shield_callout.py --test-tts
-python ed_shield_callout.py --simulate "100,74*2,24*2,9.5*2,4.5*2,0*2,25*2,100*2" --speak
-python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --speak
+python ed_shield_callout.py --simulate "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2,25*2,100*2" --speak
+python ed_shield_callout.py --simulate-hull "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2" --speak
 ```
 
 - `--list-voices` should show the Kokoro groups with `af_bella  <- current` in
   the American female row, the Piper voices below (`en_US-ljspeech-high`), and
   SAPI voices listed only as optional legacy.
 - `--test-tts` prints `Testing speech (Kokoro (open source) voice 'af_bella',
-  speed 1.0 (normal)): "Shields 75 percent. Shields 50 percent. Warning,
-  shields have dropped to 25 percent."` then should audibly say that in the
+  speed 1.0 (normal)): "Shields are at 90 percent. Shields are at 80 percent.
+  Shields are at 70 percent."` then should audibly say that in the
   Bella voice (not Microsoft Zira/David) and print `Speech OK.`
 - `--simulate ... --speak` and `--simulate-hull ... --speak` should speak every
   `>>> SPEAK:` line in order, including the special warning/recovery/hull
@@ -212,7 +224,8 @@ python ed_shield_callout.py --voice emma --test-tts --config "$env:TEMP\esc_test
   (`--voice dora` on the command line says `'dora' is ambiguous: ef_dora,
   pf_dora`).
 - Non-English groups speak the same callout line in their language (e.g.
-  Spanish female: `Escudos al 75 por ciento...`); all nine languages are
+  Spanish female: `Escudos al 90 por ciento. Escudos al 80 por ciento. Escudos
+  al 70 por ciento...`); all nine languages are
   bundled and synthesize without errors.
 - A `picker_*` temp folder may appear under `tts/cache/` during the session and
   is removed when the picker exits. `--voice NAME` overrides the voice for one
@@ -248,7 +261,7 @@ Start-Process .\ED-Shield-Callout.exe -ArgumentList --version -Wait -PassThru
 - The shield icon appears in the system tray; right-click shows the status
   line, **Test voice**, **Voice picker...**, **Move HUD...**, **Reset HUD
   position**, **Open log file**, **Quit ED Shield Callout**. Test voice speaks
-  the 75/50/25 lines; Open log opens the log in Notepad; Quit stops the
+  the 90/80/70 lines; Open log opens the log in Notepad; Quit stops the
   pythonw process and removes the icon.
 - Launching a second `ED-Shield-Callout.exe` shows the "already running"
   message box instead of starting a second instance.
@@ -318,23 +331,25 @@ ship at full shields. Expected startup: `Speech ready (Kokoro ...)`,
 `Attached: pid=...`, `Build: 4.5.0.2 ...`, then a status line every 5 s:
 
 ```
-Shields 100.0% | Hull 99.6% | shield 7195 MJ | ShieldsUp=yes | fuel 32.0/0.86 | armed: 75, 50, 25, 10-0 | hull armed: 75, 50, 25, 10, 5 | restore armed: (none)
+Shields 100.0% | Hull 99.6% | shield 7195 MJ | ShieldsUp=yes | fuel 32.0/0.86 | armed: 90, 80, 70, 60, 50, 40, 30, 20, 10 | hull armed: 90, 80, 70, 60, 50, 40, 30, 20, 10 | restore armed: (none)
 ```
 
-Nothing is spoken yet. With `--verbose` you also see `Pre-rendering 23 callouts
-in the background (cached in tts/cache)`; after ~40-60 s the first run has all
-23 phrases cached and `tts/cache/` holds that many `.wav` files.
+Nothing is spoken yet. With `--verbose` you also see `Pre-rendering 22 callouts
+in the background (cached in tts/cache)`; after roughly 40-58 s the first run
+has all 22 phrases cached (9 shield warnings, 9 hull alerts, 4 recovery lines)
+and `tts/cache/` holds those `.wav` files.
 
 **Test "burst" + re-arm with Silent Running (no combat needed):**
-A single confirmed 100% -> 0% drop is expected to speak only **"Shields
-offline. Take evasive maneuvers."** Intermediate 25/10/5 warnings are only
-expected when shields actually persist at those levels long enough to confirm
-(`confirm_samples` consecutive polls, 2 by default) - for example slow damage
-from NPC fire. A one-step collapse like Silent Running should never speak them.
+A single confirmed 100% -> 0% drop is expected to speak only **"Shields are at
+10 percent"** (the lowest decile crossed). Intermediate 80/70/60/50/40/30/20
+warnings are only expected when shields actually persist at those levels long
+enough to confirm (`confirm_samples` consecutive polls, 2 by default) - for
+example slow damage from NPC fire. A one-step collapse like Silent Running
+should never speak them.
 1. Bind/toggle Silent Running while stationary in normal space. Shields
    collapse to 0 in one step, so the tool should speak only the lowest crossed
-   threshold: **"Shields offline. Take evasive maneuvers."** (25, 10, 5 are
-   consumed silently).
+   threshold: **"Shields are at 10 percent"** (90 through 20 are consumed
+   silently; 0% is silent by default unless you configured a 0% line).
 2. Watch the status line while shields are down; `armed:` should be `(none)`
    and `restore armed:` should be `100, 75, 50, 25`.
 3. Toggle Silent Running off and wait for shields to regenerate. No warning
@@ -342,81 +357,103 @@ from NPC fire. A one-step collapse like Silent Running should never speak them.
    past each level (2 consecutive polls over it): **"Shields restored to 25
    percent."**, **"Shields restored to 50 percent."**, **"Shields restored to
    75 percent."**, **"Shields fully restored."**. `restore armed:` shrinks as
-   each fires, and `armed:` returns to `75, 50, 25, 10-0` once above 77%.
+   each fires, and `armed:` returns to
+   `90, 80, 70, 60, 50, 40, 30, 20, 10` once above 92%.
 
 **Test each warning with real damage:** take shield hits from an NPC, a
 wingmate, or by bumping a station/asteroid, walking shields down through each
-level:
-- crossing 75% -> **"Shields 75 percent"**
-- crossing 50% -> **"Shields 50 percent"**
-- crossing 25% -> **"Warning, shields have dropped to 25 percent."**
-- crossing 10% -> **"Warning, shields have dropped to 10 percent."**
-- crossing 9, 8, 7, 6% -> **"Shields 9 percent"** ... **"Shields 6 percent"**
-- crossing 5% -> **"Warning, shields have dropped to 5 percent."**
-- crossing 4, 3, 2, 1% -> **"Shields 4 percent"** ... **"Shields 1 percent"**
-- reaching 0% -> **"Shields offline. Take evasive maneuvers."**
-- hovering at 74-77% should NOT repeat 75% (hysteresis: only re-arms above 77%);
-  hovering at 75% after the recovery callout should NOT repeat "restored to
+decile:
+- crossing 90% -> **"Shields are at 90 percent"**
+- crossing 80% -> **"Shields are at 80 percent"**
+- crossing 70% -> **"Shields are at 70 percent"**
+- crossing 60% -> **"Shields are at 60 percent"**
+- crossing 50% -> **"Shields are at 50 percent"**
+- crossing 40% -> **"Shields are at 40 percent"**
+- crossing 30% -> **"Shields are at 30 percent"**
+- crossing 20% -> **"Shields are at 20 percent"**
+- crossing 10% -> **"Shields are at 10 percent"**
+- reaching 0% -> silent by default (HUD shows `SHIELDS OFFLINE`; add a `0`
+  threshold+phrase or enable `announce_down` if you want a spoken line).
+- hovering around 78-82% should NOT repeat 80% (hysteresis: only re-arms above
+  82%); the 90% warning only re-arms above 92%, and the 70% warning only above
+  72%. Hovering at 75% after the recovery callout should NOT repeat "restored to
   75%" (re-arms only below 73%).
-- after regenerating above 77%, take another hit past 75% -> **"Shields 75
-  percent"** again. After dipping below 73% and regenerating past 75% ->
+- after regenerating above 82%, take another hit past 80% -> **"Shields are at
+  80 percent"** again. After dipping below 73% and regenerating past 75% ->
   **"Shields restored to 75 percent."** again.
 - note on bursts: if one hit jumps across several thresholds, only the lowest
-  crossed one speaks (e.g. 12% -> 4% says "Shields 4 percent", skipping the 10
-  and 5 special lines). The console still logs the intermediate `armed:` state.
+  crossed one speaks (e.g. 100% -> 80% says "Shields are at 80 percent" and
+  consumes 90 silently; 95% -> 40% says "Shields are at 40 percent"; 100% -> 0%
+  says "Shields are at 10 percent"). The console still logs the intermediate
+  `armed:` state.
 
 **Test hull alerts with real hull damage:** use a ship with weak shields (or
 let a wanted NPC / wingmate / station shoot past your shields; ramming
 asteroids/station works too, and Silent Running + collision damages hull
-without shields). With hull at 100% and `hull armed: 75, 50, 25, 10, 5`:
-- crossing 75% hull -> **"Hull 75 percent."**; HUD shows a red
-  `HULL WARNING` toast and the 75 tick on the hull bar lights red with the hull
-  bar/percentage red. `hull armed:` loses 75.
-- crossing 50% hull -> **"Hull 50 percent. Retreat recommended."**;
-  the 50 hull tick lights red (not a shield tick).
-- crossing 25% -> **"Hull 25 percent."**, 10% -> **"Hull 10 percent."**,
-  5% -> **"Hull 5 percent."**
-- hovering around 74-77% hull does not repeat 75%; a single poll blip below a
+without shields). With hull at 100% and
+`hull armed: 90, 80, 70, 60, 50, 40, 30, 20, 10`:
+- crossing 90% hull -> **"Hull is at 90 percent"**; HUD shows a red
+  `HULL WARNING` toast and the 90 tick on the hull bar lights red with the hull
+  bar/percentage red. `hull armed:` loses 90.
+- crossing 80% hull -> **"Hull is at 80 percent"**; the 80 hull tick lights red
+  (not a shield tick).
+- crossing 70% -> **"Hull is at 70 percent"**, 60% -> **"Hull is at 60
+  percent"**, 50% -> **"Hull is at 50 percent"**, 40% -> **"Hull is at 40
+  percent"**, 30% -> **"Hull is at 30 percent"**, 20% -> **"Hull is at 20
+  percent"**, 10% -> **"Hull is at 10 percent"**. Hull alerts at or below 50%
+  are treated as critical hull alerts.
+- hovering around 78-82% hull does not repeat 80%; a single poll blip below a
   hull threshold does not speak (2-poll confirmation).
-- one big hit from 80% straight to 40% announces only **"Hull 50 percent.
-  Retreat recommended."** (lowest crossed).
+- one big hit from 90% straight to 40% announces only **"Hull is at 40
+  percent"** (lowest crossed; 80/70/60/50 are consumed silently).
 - **Repair to re-arm:** at 50% hull, repair past 52% (station repair, AFMU, or
   respawn) - the red hull highlight clears and 50 re-arms after 2 consecutive
-  polls above 52%. Take another hit below 50% -> the retreat line speaks again.
-  A single 53% spike does not re-arm it. There are no "hull restored" callouts
-  on the way up.
-- **Silent hull baseline:** start the tool with hull already at ~60%. Status
-  line shows `hull armed: 50, 25, 10, 5` and nothing is spoken for 75%. Later
-  hull damage past 50% speaks normally, and repairing above 77% re-arms 75.
+  polls above 52%. Take another hit below 50% -> "Hull is at 50 percent"
+  speaks again. A single 53% spike does not re-arm it. There are no "hull
+  restored" callouts on the way up.
+- **Silent hull baseline:** start the tool with hull already at ~75%. Status
+  line shows `hull armed: 70, 60, 50, 40, 30, 20, 10` and nothing is spoken
+  for the 90/80 levels you are already below. Later hull damage past 70%
+  speaks normally, and repairing above 92% re-arms 90 (above 82% re-arms 80,
+  and so on).
 - **Shield/hull independence:** a shield hit crossing 50% must not consume the
   hull 50% alert, and a hull hit must not consume a shield threshold. If shields
-  go offline while hull crosses 50%, the offline toast stays on top, but the
-  50 hull tick and red hull bar must still light up (highlights are independent
-  of which toast wins).
+  go offline while hull crosses 50%, the critical hull toast
+  (`Hull is at 50 percent`) outranks the low-shields warning, while the
+  50 hull tick and red hull bar still light up (highlights are independent of
+  which toast wins). A configured 0% offline toast outranks everything.
 
-**Test fast-countdown pacing:** during the damage run, if shields fall several
-percent per second, you may hear a special phrase followed by only the latest
-number (e.g. "Warning, shields have dropped to 10 percent." then "Warning,
-shields have dropped to 5 percent." then "Shields offline..."). That is
-`tts.drop_stale` working: queued-but-unspoken stale percentages are skipped so
-the voice stays current, while critical shields-offline/hull alerts are never
-discarded by routine speech; the console log shows every line that was
-triggered. Set `"drop_stale": false` to hear every single line in order
-instead.
+**Test fast-burst pacing:** during the damage run, if shields fall several
+levels per second, you may hear only the latest crossed level (for example
+"Shields are at 30 percent" after a rapid collapse through 90..40, or with
+custom sub-10% thresholds the lowest configured level). That is `tts.drop_stale`
+working: queued-but-unspoken warnings are skipped so the voice stays current,
+while critical shields-offline (a configured 0%/`announce_down` line) and
+critical hull alerts are never discarded by routine speech; the console log
+shows every line that was triggered. Set `"drop_stale": false` to hear every
+single line in order instead.
 
 **Test single-sample noise does not re-arm (v1.5.5):**
 - `--simulate "100,70,100*2" --no-tts` should NOT say "Shields fully restored."
-  (the single 70% sample never confirmed the 75% drop, so the 100% recovery is
+  (the single 70% sample never confirmed the drop, so the 100% recovery is
   not armed by it).
-- `--simulate "100,74*2,80,74*2" --no-tts` should say "Shields 75 percent"
-  once (the single 80% spike does not re-arm 75%).
-- `--simulate "100,74*2,80*2,74*2" --no-tts` should say it twice (two 80%
+- `--simulate "100,74*2,84,74*2" --no-tts` should say "Shields are at 80
+  percent" once (the single 84% spike does not re-arm 80%).
+- `--simulate "100,74*2,84*2,74*2" --no-tts` should say it twice (two 84%
   samples re-arm it).
-- `--simulate "100,49*2,24*2,9*2,0*2" --no-tts` should speak 50, 25, 10,
-  offline only (bursts still announce the lowest crossed level).
-- `--simulate "100,0*2,25*2,50*2,75*2,100*2" --no-tts` should speak offline,
-  then restored 25 / 50 / 75 / fully restored.
-- Same checks with `--simulate-hull` (`100,74*2,80,74*2` etc.) and the SAPI
+- `--simulate "100,49*2,24*2,9*2,0*2" --no-tts` should speak "Shields are at 50
+  percent", "Shields are at 30 percent", "Shields are at 10 percent" only
+  (bursts announce the lowest crossed level; 0% is silent by default).
+- `--simulate "100,89*2,79*2,69*2" --no-tts` should speak "Shields are at 90
+  percent", "Shields are at 80 percent", "Shields are at 70 percent" in order;
+  `100,79*2,69*2` should speak only "Shields are at 80 percent" then "Shields
+  are at 70 percent" (the 90% warning is consumed silently in the burst to
+  79%, the 70% warning stays armed).
+- `--simulate "100,89*2,86*2,89*2" --no-tts` should speak "Shields are at 90
+  percent" once only (hysteresis: 86% is not above 90 + 2).
+- `--simulate "100,0*2,25*2,50*2,75*2,100*2" --no-tts` should speak "Shields
+  are at 10 percent", then restored 25 / 50 / 75 / fully restored.
+- Same checks with `--simulate-hull` (`100,74*2,84,74*2` etc.) and the SAPI
   engine if configured (`"engine": "sapi"`).
 
 **Test stale-telemetry handling (v1.5.5):** while locked onto your ship, cause
@@ -446,7 +483,8 @@ deterministic offline suite covers the timer paths. Watch:
   `"poll_hz": 10` -> `LIVE · 10 Hz`).
 
 **Test live voice switching + ship change (v1.5.5):** trigger an alert (e.g.
-Silent Running -> offline line or a hull warning), then immediately use tray ->
+Silent Running shield collapse to the 10% callout or a hull warning), then
+immediately use tray ->
 **Voice picker...** and save a different voice. The old voice should finish its
 current line and any already-queued line before the new voice takes over; the
 confirmed alert must not be cut off and you should never hear two voices at
@@ -471,11 +509,11 @@ as soon as it appears, even if an archived journal's timestamp was touched
 newer in the meantime. The new journal's events should be announced once, in
 order, without requiring another write to it.
 
-**Test silent baseline:** get your shields below 75% (e.g. ~60%) before
-starting the tool, then launch it. The status line should show `armed: 50, 25,
-10-0` and `restore armed: 100, 75`; nothing is spoken for the 75% you were
-already below. Crossing 50% later speaks normally, and regenerating past 75%
-and 100% plays their recovery callouts.
+**Test silent baseline:** get your shields below 90% (e.g. ~75%) before
+starting the tool, then launch it. The status line should show
+`armed: 70, 60, 50, 40, 30, 20, 10` and `restore armed: 100, 75`; nothing is
+spoken for the 90/80 levels you were already below. Crossing 70% later speaks
+normally, and regenerating past 75% and 100% plays their recovery callouts.
 
 **Test ship-change relock:** dock, swap to another ship in the shipyard (or
 use the journal `Resurrect`/`Died` path by dying/redeploying). Expected log:
@@ -488,8 +526,8 @@ EliteDangerous64.exe to start...`.
 
 `--verbose` adds per-poll debug lines (shield/hull %, entity, slot) and
 journal `ShieldState`/`HullDamage` notes while you test. If `announce_down:
-true` is set in `config.json`, also verify **"Shields down"** at 0% in
-addition to the 0% phrase, and that it does not repeat until shields recover
+true` is set in `config.json`, also verify **"Shields down"** at 0% in addition
+to any configured 0% phrase, and that it does not repeat until shields recover
 above `down_epsilon + 2.0`.
 
 ### What to report back if something fails

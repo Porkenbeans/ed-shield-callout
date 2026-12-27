@@ -26,7 +26,11 @@ import test_ed_shield_callout as legacy
 _REAL_SLEEP = time.sleep
 _SHA = "b1e9c86ca6c3d7ea693cc86972562cedd6251702b19d1e1565b37108378ae8ae"
 _BUILD = esc.BUILD_PROFILES[_SHA]
-_OFFLINE = esc.DEFAULT_PHRASES["0"]
+# Synthetic "offline" line for queue-priority tests. The default threshold
+# ladder ends at 10%, so live collapses to 0% speak the 10% callout instead.
+_OFFLINE = "Shields offline. Take evasive maneuvers."
+# Lowest callout a burst to 0% speaks with the default 10% ladder.
+_LOW_SHIELD = esc.DEFAULT_PHRASES["10"]
 
 
 def _default_state(**overrides):
@@ -155,28 +159,28 @@ class RearmConfirmationTests(unittest.TestCase):
         # 100%) must not re-arm recovery 100: one sample is not confirmation.
         self.assertEqual(_feed(st, 70.0, 100.0, 100.0, 70.0, 100.0, 100.0), [])
         self.assertNotIn(100.0, st.recovery_armed_list())
-        # Two consecutive 70% samples confirm it (and discharge the 75 warning).
-        self.assertEqual(_feed(st, 70.0, 70.0), ["Shields 75 percent"])
+        # Two consecutive 70% samples confirm the lowest crossed callout (70%).
+        self.assertEqual(_feed(st, 70.0, 70.0), ["Shields are at 70 percent"])
         self.assertIn(100.0, st.recovery_armed_list())
         self.assertEqual(_feed(st, 100.0, 100.0), ["Shields fully restored."])
 
     def test_single_spike_does_not_rearm_shield_warning(self) -> None:
         st = _default_state()
-        self.assertEqual(_feed(st, 100.0, 74.0, 74.0), ["Shields 75 percent"])
-        self.assertEqual(_feed(st, 80.0, 74.0, 74.0), [])
-        self.assertEqual(_feed(st, 80.0, 80.0, 74.0, 74.0), ["Shields 75 percent"])
+        self.assertEqual(_feed(st, 100.0, 84.0, 84.0), ["Shields are at 90 percent"])
+        self.assertEqual(_feed(st, 93.0, 84.0, 84.0), [])
+        self.assertEqual(_feed(st, 93.0, 93.0, 84.0, 84.0), ["Shields are at 90 percent"])
 
     def test_single_spike_does_not_rearm_hull_warning(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
         hull = lambda *pcts: [p for pct in pcts for p in st.update_hull(pct / 100.0)]
-        self.assertEqual(hull(74.0, 74.0), ["Hull 75 percent."])
-        self.assertEqual(hull(80.0, 74.0, 74.0), [])
-        self.assertEqual(hull(80.0, 80.0, 74.0, 74.0), ["Hull 75 percent."])
+        self.assertEqual(hull(84.0, 84.0), ["Hull is at 90 percent"])
+        self.assertEqual(hull(93.0, 84.0, 84.0), [])
+        self.assertEqual(hull(93.0, 93.0, 84.0, 84.0), ["Hull is at 90 percent"])
 
     def test_single_spike_does_not_rearm_recovery(self) -> None:
         st = _default_state()
-        self.assertEqual(_feed(st, 100.0, 70.0, 70.0), ["Shields 75 percent"])
+        self.assertEqual(_feed(st, 100.0, 69.0, 69.0), ["Shields are at 70 percent"])
         self.assertEqual(_feed(st, 75.5, 75.5), ["Shields restored to 75 percent."])
         # One 72.5% sample (below 75 - 2) must not rearm recovery 75.
         self.assertEqual(_feed(st, 72.5, 75.5, 75.5), [])
@@ -185,18 +189,17 @@ class RearmConfirmationTests(unittest.TestCase):
     def test_shields_down_rearm_needs_confirmation(self) -> None:
         st = _default_state(announce_down=True, down_epsilon=0.5)
         out = _feed(st, 100.0, 0.0, 0.0)
-        self.assertEqual(out, ["Shields offline. Take evasive maneuvers.", "Shields down"])
+        self.assertEqual(out, ["Shields are at 10 percent", "Shields down"])
         # A single 3% sample is above 2.5% but must not rearm "Shields down".
         self.assertEqual(_feed(st, 3.0, 0.0, 0.0), [])
-        self.assertEqual(_feed(st, 3.0, 3.0, 0.0, 0.0),
-                         ["Shields offline. Take evasive maneuvers.", "Shields down"])
+        self.assertEqual(_feed(st, 3.0, 3.0, 0.0, 0.0), ["Shields down"])
 
     def test_confirm_samples_one_keeps_immediate_rearm(self) -> None:
         st = esc.ThresholdState(thresholds=(75.0, 50.0), hull_thresholds=(75.0, 50.0),
                                 recovery_thresholds=(75.0,), confirm_samples=1,
                                 announce_down=True, down_epsilon=0.5)
-        self.assertEqual(_feed(st, 100.0, 74.0), ["Shields 75 percent"])
-        self.assertEqual(_feed(st, 78.0, 74.0), ["Shields 75 percent"])
+        self.assertEqual(_feed(st, 100.0, 74.0), ["Shields are at 75 percent"])
+        self.assertEqual(_feed(st, 78.0, 74.0), ["Shields are at 75 percent"])
         # 70% is below 75 - 2 (73): arms recovery 75 in one sample (the 75
         # warning is already discharged, so dropping to 70% is silent).
         self.assertEqual(_feed(st, 70.0), [])
@@ -206,31 +209,31 @@ class RearmConfirmationTests(unittest.TestCase):
         self.assertEqual(_feed(st, 72.0), [])  # one sample below 73 re-arms immediately
         self.assertEqual(_feed(st, 75.0), ["Shields restored to 75 percent"])
         st.baseline(1.0, hull_ratio=1.0)
-        self.assertEqual(st.update_hull(0.74), ["Hull 75 percent."])
+        self.assertEqual(st.update_hull(0.74), ["Hull is at 75 percent"])
         self.assertEqual(st.update_hull(0.78), [])
-        self.assertEqual(st.update_hull(0.74), ["Hull 75 percent."])
-        self.assertEqual(_feed(st, 0.0), ["Shields 50 percent", "Shields down"])
+        self.assertEqual(st.update_hull(0.74), ["Hull is at 75 percent"])
+        self.assertEqual(_feed(st, 0.0), ["Shields are at 50 percent", "Shields down"])
 
     def test_user_repro_sequences(self) -> None:
         # 100,70,100*2 -> no false "Shields fully restored."
         self.assertEqual(_feed(_default_state(), 100.0, 70.0, 100.0, 100.0), [])
-        # 100,74*2,80,74*2 -> 75% speaks once.
+        # 100,74*2,80,74*2 -> 80% speaks once (single 80% sample inside the band).
         self.assertEqual(_feed(_default_state(), 100.0, 74.0, 74.0, 80.0, 74.0, 74.0),
-                         ["Shields 75 percent"])
-        # 100,74*2,80*2,74*2 -> 75% speaks twice.
+                         ["Shields are at 80 percent"])
+        # 100,74*2,83*2,74*2 -> 80% speaks twice (83% re-arms 80, not 90).
         self.assertEqual(
-            _feed(_default_state(), 100.0, 74.0, 74.0, 80.0, 80.0, 74.0, 74.0),
-            ["Shields 75 percent", "Shields 75 percent"])
+            _feed(_default_state(), 100.0, 74.0, 74.0, 83.0, 83.0, 74.0, 74.0),
+            ["Shields are at 80 percent", "Shields are at 80 percent"])
         # Bursts still announce only the lowest crossed threshold.
         self.assertEqual(
             _feed(_default_state(), 100.0, 49.0, 49.0, 24.0, 24.0, 9.0, 9.0, 0.0, 0.0),
-            ["Shields 50 percent", "Warning, shields have dropped to 25 percent.",
-             "Shields 9 percent", "Shields offline. Take evasive maneuvers."])
+            ["Shields are at 50 percent", "Shields are at 30 percent",
+             "Shields are at 10 percent"])
         # Burst to zero then regeneration callouts.
         self.assertEqual(
             _feed(_default_state(), 100.0, 0.0, 0.0, 25.0, 25.0, 50.0, 50.0,
                   75.0, 75.0, 100.0, 100.0),
-            ["Shields offline. Take evasive maneuvers.",
+            ["Shields are at 10 percent",
              "Shields restored to 25 percent.", "Shields restored to 50 percent.",
              "Shields restored to 75 percent.", "Shields fully restored."])
 
@@ -241,17 +244,17 @@ class RearmConfirmationTests(unittest.TestCase):
         st.clear_pending()
         self.assertEqual(st.armed_list(), list(st.thresholds))  # armed preserved
         self.assertEqual(_feed(st, 74.0), [])       # pre-gap sample cannot count
-        self.assertEqual(_feed(st, 74.0), ["Shields 75 percent"])
+        self.assertEqual(_feed(st, 74.0), ["Shields are at 80 percent"])
         # Same for hull.
         st.baseline(1.0, hull_ratio=1.0)
         self.assertEqual(st.update_hull(0.74), [])
         st.clear_pending()
         self.assertTrue(st.hull_baselined)
         self.assertEqual(st.update_hull(0.74), [])
-        self.assertEqual(st.update_hull(0.74), ["Hull 75 percent."])
+        self.assertEqual(st.update_hull(0.74), ["Hull is at 80 percent"])
         # Same for recovery confirmation.
         st2 = _default_state()
-        self.assertEqual(_feed(st2, 100.0, 70.0, 70.0), ["Shields 75 percent"])
+        self.assertEqual(_feed(st2, 100.0, 70.0, 70.0), ["Shields are at 70 percent"])
         self.assertIn(75.0, st2.recovery_armed_list())
         self.assertEqual(_feed(st2, 75.0), [])
         st2.clear_pending()
@@ -268,12 +271,12 @@ class RearmConfirmationTests(unittest.TestCase):
                 out.extend(st.update_hull(pct / 100.0))
             return out
 
-        self.assertEqual(run(74.0, 74.0, 80.0, 74.0, 74.0), ["Hull 75 percent."])
-        self.assertEqual(run(74.0, 74.0, 80.0, 80.0, 74.0, 74.0),
-                         ["Hull 75 percent.", "Hull 75 percent."])
-        self.assertEqual(run(74.0, 74.0, 49.0, 49.0, 24.0, 24.0, 9.0, 9.0, 4.0, 4.0),
-                         ["Hull 75 percent.", "Hull 50 percent. Retreat recommended.",
-                          "Hull 25 percent.", "Hull 10 percent.", "Hull 5 percent."])
+        self.assertEqual(run(74.0, 74.0, 80.0, 74.0, 74.0), ["Hull is at 80 percent"])
+        self.assertEqual(run(74.0, 74.0, 83.0, 83.0, 74.0, 74.0),
+                         ["Hull is at 80 percent", "Hull is at 80 percent"])
+        self.assertEqual(run(74.0, 74.0, 49.0, 49.0, 24.0, 24.0, 9.0, 9.0),
+                         ["Hull is at 80 percent", "Hull is at 50 percent",
+                          "Hull is at 30 percent", "Hull is at 10 percent"])
 
 
 # ---------------------------------------------------------------------------
@@ -328,39 +331,44 @@ class SpeechPriorityTests(unittest.TestCase):
     def test_categories_are_structured_metadata_not_text(self) -> None:
         st = _default_state()
         self.assertEqual(st.update_announcements(1.0), [])  # baseline
-        self.assertEqual(st.update_announcements(0.74), [])
-        anns = st.update_announcements(0.74)
+        self.assertEqual(st.update_announcements(0.84), [])
+        anns = st.update_announcements(0.84)
         self.assertEqual([(a.text, a.category) for a in anns],
-                         [("Shields 75 percent", esc.ANNOUNCE_SHIELD_WARNING)])
+                         [("Shields are at 90 percent", esc.ANNOUNCE_SHIELD_WARNING)])
         anns = st.update_announcements(0.09)
         self.assertEqual(anns, [])
         anns = st.update_announcements(0.09)
         self.assertEqual([(a.text, a.category) for a in anns],
-                         [("Shields 9 percent", esc.ANNOUNCE_SHIELD_COUNTDOWN)])
-        st.baseline(1.0, hull_ratio=1.0)
-        st.update_hull(0.74)
-        anns = st.update_hull_announcements(0.74)
+                         [("Shields are at 10 percent", esc.ANNOUNCE_SHIELD_WARNING)])
+        # Without a phrase entry, <=10 thresholds keep the countdown category.
+        countdown = _default_state(phrases={}, thresholds=[10.0, 5.0])
+        countdown.baseline(1.0)
+        countdown.update_announcements(0.04)
+        anns = countdown.update_announcements(0.04)
         self.assertEqual([(a.text, a.category) for a in anns],
-                         [("Hull 75 percent.", esc.ANNOUNCE_HULL_WARNING)])
+                         [("Shields are at 5 percent", esc.ANNOUNCE_SHIELD_COUNTDOWN)])
+        st.baseline(1.0, hull_ratio=1.0)
+        st.update_hull(0.84)
+        anns = st.update_hull_announcements(0.84)
+        self.assertEqual([(a.text, a.category) for a in anns],
+                         [("Hull is at 90 percent", esc.ANNOUNCE_HULL_WARNING)])
         st.update_hull(0.49)
         anns = st.update_hull_announcements(0.49)
         self.assertEqual([(a.text, a.category) for a in anns],
-                         [("Hull 50 percent. Retreat recommended.", esc.ANNOUNCE_CRITICAL_HULL)])
-        # 0% and the announce_down phrase are the critical offline category.
+                         [("Hull is at 50 percent", esc.ANNOUNCE_CRITICAL_HULL)])
+        # announce_down is the critical offline category.
         st2 = _default_state(announce_down=True)
         st2.baseline(1.0)
         anns = []
-        for pct in (0.10, 0.10, 0.0, 0.0):
+        for pct in (0.09, 0.09, 0.0, 0.0):
             anns.extend(st2.update_announcements(pct))
         cats = [(a.text, a.category) for a in anns]
-        self.assertIn(("Warning, shields have dropped to 10 percent.",
-                       esc.ANNOUNCE_SHIELD_WARNING), cats)
-        self.assertIn(("Shields offline. Take evasive maneuvers.",
-                       esc.ANNOUNCE_CRITICAL_OFFLINE), cats)
+        self.assertIn(("Shields are at 10 percent", esc.ANNOUNCE_SHIELD_WARNING), cats)
         self.assertIn(("Shields down", esc.ANNOUNCE_CRITICAL_OFFLINE), cats)
 
     def test_shields_offline_and_hull_warning_both_kept(self) -> None:
-        # (A) shields 100 -> 0 while hull -> 74: critical offline survives.
+        # (A) shields 100 -> 0 while hull -> 74: both the 10% shield warning
+        # and the 80% hull warning survive.
         state = _default_state()
         state.baseline(1.0, hull_ratio=1.0)
         anns: list[esc.Announcement] = []
@@ -369,14 +377,14 @@ class SpeechPriorityTests(unittest.TestCase):
         for pct in (0.74, 0.74):
             anns.extend(state.update_hull_announcements(pct))
         self.assertEqual([a.category for a in anns],
-                         [esc.ANNOUNCE_CRITICAL_OFFLINE, esc.ANNOUNCE_HULL_WARNING])
+                         [esc.ANNOUNCE_SHIELD_WARNING, esc.ANNOUNCE_HULL_WARNING])
         tts = self._busy()
         for ann in anns:
             tts.speak(ann.text, category=ann.category)
         self.assertEqual(self._drain(tts), [
             "blocker line",
-            "Shields offline. Take evasive maneuvers.",
-            "Hull 75 percent.",
+            "Shields are at 10 percent",
+            "Hull is at 80 percent",
         ])
 
     def test_routine_announcements_never_discard_pending_critical(self) -> None:
@@ -413,49 +421,65 @@ class SpeechPriorityTests(unittest.TestCase):
         ])
 
     def test_rapid_countdown_does_not_read_obsolete_values(self) -> None:
-        # (B) rapid 10..1,0 countdown while the worker is stuck on one line.
+        # (B) rapid 90..10 decile cascade while the worker is stuck on one line:
+        # each newer shield warning replaces the older queued ones.
         st = _default_state()
         st.baseline(1.0)
         anns: list[esc.Announcement] = []
-        for pct in (0.74, 0.74, 0.49, 0.49, 0.24, 0.24, 0.10, 0.10,
-                    0.09, 0.09, 0.08, 0.08, 0.07, 0.07, 0.06, 0.06,
-                    0.05, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02, 0.02,
-                    0.01, 0.01, 0.00, 0.00):
+        for pct in (0.84, 0.84, 0.74, 0.74, 0.64, 0.64, 0.54, 0.54, 0.44, 0.44,
+                    0.34, 0.34, 0.24, 0.24, 0.14, 0.14, 0.04, 0.04):
             anns.extend(st.update_announcements(pct))
-        self.assertTrue(len(anns) >= 8, len(anns))
-        self.assertEqual(anns[-1].category, esc.ANNOUNCE_CRITICAL_OFFLINE)
+        self.assertEqual(len(anns), 9)
+        self.assertEqual(anns[-1].text, "Shields are at 10 percent")
+        self.assertEqual(anns[-1].category, esc.ANNOUNCE_SHIELD_WARNING)
         tts = self._busy()
         for ann in anns:
             tts.speak(ann.text, category=ann.category)
-        spoken = self._drain(tts)
-        self.assertEqual(spoken, ["blocker line", "Shields offline. Take evasive maneuvers."])
+        self.assertEqual(self._drain(tts), ["blocker line", "Shields are at 10 percent"])
 
-        # Without reaching 0%, only the newest countdown survives.
+        # Stopping at 24% leaves only the newest decile warning.
         st2 = _default_state()
         st2.baseline(1.0)
         anns2: list[esc.Announcement] = []
-        for pct in (0.24, 0.24, 0.10, 0.10, 0.09, 0.09, 0.08, 0.08,
-                    0.07, 0.07, 0.06, 0.06, 0.05, 0.05, 0.04, 0.04, 0.03, 0.03):
+        for pct in (0.84, 0.84, 0.74, 0.74, 0.64, 0.64, 0.54, 0.54,
+                    0.44, 0.44, 0.34, 0.34, 0.24, 0.24):
             anns2.extend(st2.update_announcements(pct))
         tts2 = self._busy()
         for ann in anns2:
             tts2.speak(ann.text, category=ann.category)
-        self.assertEqual(self._drain(tts2), ["blocker line", "Shields 3 percent"])
+        self.assertEqual(self._drain(tts2), ["blocker line", "Shields are at 30 percent"])
+
+        # With announce_down enabled, the critical offline line supersedes all
+        # queued routine shield warnings.
+        st3 = _default_state(announce_down=True)
+        st3.baseline(1.0)
+        anns3: list[esc.Announcement] = []
+        for pct in (0.54, 0.54, 0.34, 0.34, 0.14, 0.14, 0.0, 0.0):
+            anns3.extend(st3.update_announcements(pct))
+        self.assertEqual((anns3[-1].text, anns3[-1].category),
+                         ("Shields down", esc.ANNOUNCE_CRITICAL_OFFLINE))
+        tts3 = self._busy()
+        for ann in anns3:
+            tts3.speak(ann.text, category=ann.category)
+        self.assertEqual(self._drain(tts3), ["blocker line", "Shields down"])
 
     def test_critical_hull_survives_burst_to_4_percent(self) -> None:
-        # (C) hull 100 -> 4 while the worker is busy: most relevant hull warning stays.
+        # (C) hull 100 -> 4 while the worker is busy: the newest critical hull
+        # warning replaces the older hull warnings.
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
         anns: list[esc.Announcement] = []
-        for pct in (0.74, 0.74, 0.49, 0.49, 0.24, 0.24, 0.09, 0.09, 0.04, 0.04):
+        for pct in (0.84, 0.84, 0.74, 0.74, 0.64, 0.64, 0.54, 0.54, 0.44, 0.44,
+                    0.34, 0.34, 0.24, 0.24, 0.14, 0.14, 0.04, 0.04):
             anns.extend(st.update_hull_announcements(pct))
-        self.assertEqual(anns[-1].text, "Hull 5 percent.")
+        self.assertEqual(anns[-1].text, "Hull is at 10 percent")
+        self.assertEqual(anns[-1].category, esc.ANNOUNCE_CRITICAL_HULL)
         tts = self._busy()
         for ann in anns:
             tts.speak(ann.text, category=ann.category)
-        self.assertEqual(self._drain(tts), ["blocker line", "Hull 5 percent."])
+        self.assertEqual(self._drain(tts), ["blocker line", "Hull is at 10 percent"])
 
-        # A 75 -> 50 hull sequence keeps only the critical 50% retreat warning.
+        # A 74 -> 49 hull sequence keeps only the critical 50% warning.
         st2 = _default_state()
         st2.baseline(1.0, hull_ratio=1.0)
         anns2: list[esc.Announcement] = []
@@ -465,7 +489,7 @@ class SpeechPriorityTests(unittest.TestCase):
         for ann in anns2:
             tts2.speak(ann.text, category=ann.category)
         self.assertEqual(self._drain(tts2),
-                         ["blocker line", "Hull 50 percent. Retreat recommended."])
+                         ["blocker line", "Hull is at 50 percent"])
 
     def test_recovery_never_suppresses_pending_critical_hull(self) -> None:
         # (D) shield recovery while critical hull warnings are pending.
@@ -820,8 +844,8 @@ class HudPriorityAndLabelTests(unittest.TestCase):
         # Confirmed drop to 49% fires the 50% hull warning and disarms it.
         self.assertEqual(state.update_hull(0.49), [])
         self.assertEqual(state.update_hull(0.49),
-                         ["Hull 50 percent. Retreat recommended."])
-        hud.toast("Hull 50 percent. Retreat recommended.", "hull", hull_threshold=50.0,
+                         ["Hull is at 50 percent"])
+        hud.toast("Hull is at 50 percent", "hull", hull_threshold=50.0,
                   category=esc.ANNOUNCE_CRITICAL_HULL)
         self.assertEqual(hud._snapshot().hull_hot, 50.0)
         # Single 53% repair spike: threshold not re-armed yet -> highlight stays.
@@ -906,7 +930,7 @@ class HudPriorityAndLabelTests(unittest.TestCase):
 
 class ConfigCompatibilityTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(esc.APP_VERSION, "1.5.5")
+        self.assertEqual(esc.APP_VERSION, "1.5.6")
 
     def test_minimal_legacy_config_gets_v155_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -927,8 +951,10 @@ class ConfigCompatibilityTests(unittest.TestCase):
     def test_default_config_unchanged_for_existing_keys(self) -> None:
         raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
         cfg = esc.validate_config(raw)
-        self.assertEqual(cfg.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
-        self.assertEqual(cfg.hull_phrases[50.0], "Hull 50 percent. Retreat recommended.")
+        self.assertEqual(cfg.hull_thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
+        self.assertEqual(cfg.hull_phrase, "Hull is at {pct} percent")
+        self.assertEqual(cfg.hull_phrases, {})
         self.assertEqual(cfg.poll_hz, 20.0)
         self.assertTrue(cfg.tts_drop_stale)
 
@@ -1814,25 +1840,25 @@ class LiveTelemetryLoopTests(unittest.TestCase):
         # poll after the gap must not combine with the pre-gap single 74% poll.
         tts = h.tts_instances[0]
         spoken = [(text, cat, at) for text, cat, at in tts.spoken]
-        self.assertEqual(spoken[0][0], "Shields 75 percent")
+        self.assertEqual(spoken[0][0], "Shields are at 80 percent")
         self.assertEqual(spoken[0][1], esc.ANNOUNCE_SHIELD_WARNING)
         self.assertGreater(spoken[0][2], 1031.02)  # second post-gap 74% poll
 
         # (D) ship change: old pending 49% sample does not leak into the new ship;
         # the new ship is baselined silently and announces its own crossings.
         raw_spoken = [s[0] for s in spoken]
-        self.assertNotIn("Shields 50 percent", raw_spoken)
+        self.assertNotIn("Shields are at 50 percent", raw_spoken)
         self.assertNotIn("Shields restored", " ".join(raw_spoken))
         self.assertIn("Player ship entity changed: 0xAAAA -> 0xBBBB; "
                       "thresholds re-baselined silently", log)
         self.assertEqual([(t, c) for t, c, _ in spoken[1:]],
-                         [("Warning, shields have dropped to 25 percent.",
+                         [("Shields are at 20 percent",
                            esc.ANNOUNCE_SHIELD_WARNING)])
         self.assertGreater(spoken[1][2], 1032.5)
         hud_toasts = [(text, cat) for text, _k, cat, _t, _h in h.hud.toasts]
         self.assertEqual(hud_toasts, [
-            ("Shields 75 percent", esc.ANNOUNCE_SHIELD_WARNING),
-            ("Warning, shields have dropped to 25 percent.", esc.ANNOUNCE_SHIELD_WARNING),
+            ("Shields are at 80 percent", esc.ANNOUNCE_SHIELD_WARNING),
+            ("Shields are at 20 percent", esc.ANNOUNCE_SHIELD_WARNING),
         ])
 
         # Clean shutdown closes everything.
@@ -1906,21 +1932,21 @@ class LiveFollowupRegressionTests(unittest.TestCase):
             if i == 0:
                 return h.sample(1.0)
             if i <= 2:
-                return h.sample(0.74)             # confirm -> 75% warning, disarm 75
+                return h.sample(0.74)             # confirm -> 80% warning, disarm 90/80
             if i == 3:
                 h.clock.now += 2.0                # loop stall, no poll returns None
-                return h.sample(0.74)
+                return h.sample(0.64)             # single pending 70% crossing
             if i <= 5:
-                return h.sample(0.80)             # confirmed repair re-arms 75
+                return h.sample(0.83)             # confirmed repair re-arms 80
             if i <= 7:
-                return h.sample(0.74)             # confirms 75 again
-            return h.sample(0.74)                 # stay below 75: no recovery line
+                return h.sample(0.74)             # confirms 80 again
+            return h.sample(0.74)                 # stay above 73: no recovery line
 
         h = LiveHarness(self, script, quit_at=1003.0)
         self.assertEqual(h.run(), 0)
         log = h.log_text()
         self.assertEqual([a[0] for a in h.console.announcements],
-                         ["Shields 75 percent", "Shields 75 percent"])
+                         ["Shields are at 80 percent", "Shields are at 80 percent"])
         self.assertLess(h.console.announcements[0][3], 1001.0)
         self.assertGreater(h.console.announcements[1][3], 1002.2)
         self.assertRegex(log, r"Telemetry gap of 2\.\ds between readings; "
@@ -1944,11 +1970,11 @@ class LiveFollowupRegressionTests(unittest.TestCase):
         old = [snap for ent, snap in hud.snapshots if ent == 0xAAAA and snap.ratio == 0.0]
         self.assertTrue(old)
         last_old = old[-1]
-        self.assertEqual(last_old.toast_text, _OFFLINE)
+        self.assertEqual(last_old.toast_text, "Hull is at 50 percent")
         self.assertEqual(last_old.toast_priority,
-                         esc.ANNOUNCE_PRIORITY[esc.ANNOUNCE_CRITICAL_OFFLINE])
-        self.assertEqual(last_old.hot_threshold, 0.0)
-        self.assertEqual(last_old.hull_hot, 50.0)   # hull tick lit behind offline toast
+                         esc.ANNOUNCE_PRIORITY[esc.ANNOUNCE_CRITICAL_HULL])
+        self.assertEqual(last_old.hot_threshold, 10.0)
+        self.assertEqual(last_old.hull_hot, 50.0)   # hull critical toast wins, tick lit
         new = [snap for ent, snap in hud.snapshots if ent == 0xBBBB]
         self.assertTrue(new)
         for snap in new:
@@ -1959,7 +1985,7 @@ class LiveFollowupRegressionTests(unittest.TestCase):
             self.assertIsNone(snap.hot_threshold)
             self.assertIsNone(snap.hull_hot)
         self.assertEqual([a[0] for a in h.console.announcements],
-                         [_OFFLINE, esc.DEFAULT_HULL_PHRASES["50"]])
+                         [_LOW_SHIELD, esc.DEFAULT_HULL_PHRASE.format(pct="50")])
 
     def test_voice_switch_defers_until_busy_old_voice_finishes_and_ship_change_purges_old_speech(self) -> None:
         released = {"done": False}
@@ -1995,8 +2021,8 @@ class LiveFollowupRegressionTests(unittest.TestCase):
         # Old ship's confirmed offline line was announced, then purged by the
         # ship change before it could start; only the manual blocker played.
         self.assertEqual(old.spoken, ["Previous line"])
-        self.assertEqual([s[0] for s in new.spoken], [_OFFLINE])
-        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE, _OFFLINE])
+        self.assertEqual([s[0] for s in new.spoken], [_LOW_SHIELD])
+        self.assertEqual([a[0] for a in h.console.announcements], [_LOW_SHIELD, _LOW_SHIELD])
         # The voice switch waited until the old voice finished its current line.
         self.assertEqual(len(old.close_times), 1)
         self.assertGreaterEqual(old.close_times[0], 1002.5)
@@ -2040,8 +2066,8 @@ class LiveFollowupRegressionTests(unittest.TestCase):
         self.assertNotIn("Speech switched:", log)
         self.assertTrue(failed.closed)
         # The busy engine kept playing; its queued confirmed alert was not cut.
-        self.assertEqual(old.spoken, ["Previous line", _OFFLINE])
-        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE])
+        self.assertEqual(old.spoken, ["Previous line", _LOW_SHIELD])
+        self.assertEqual([a[0] for a in h.console.announcements], [_LOW_SHIELD])
         self.assertEqual(len(old.close_times), 1)
         self.assertGreaterEqual(old.close_times[0], 1004.9)
 
@@ -2073,7 +2099,7 @@ class LiveFollowupRegressionTests(unittest.TestCase):
         # Offline was queued behind the busy manual line and the manual test
         # line behind it: the journal relock drops only the combat line.
         self.assertEqual(old.spoken, ["Previous line", self._test_line(h.cfg)])
-        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE])
+        self.assertEqual([a[0] for a in h.console.announcements], [_LOW_SHIELD])
         snap = h.hud._snapshot()
         self.assertEqual(snap.ratio, 1.0)
         self.assertEqual(snap.mode, "live")
@@ -2108,7 +2134,7 @@ class LiveFollowupRegressionTests(unittest.TestCase):
         self.assertIn("EliteDangerous64.exe exited (pid 4242).", log)
         self.assertGreaterEqual(log.count("Attached: pid=4242"), 2)
         self.assertEqual(old.spoken, ["Previous line", self._test_line(h.cfg)])
-        self.assertEqual([a[0] for a in h.console.announcements], [_OFFLINE])
+        self.assertEqual([a[0] for a in h.console.announcements], [_LOW_SHIELD])
         self.assertTrue(any(1000.95 <= t <= 1001.2 for t in h.hud.searching_times),
                         h.hud.searching_times)
         self.assertEqual(h.hud.updates[-1][1], 1.0)
@@ -2122,22 +2148,22 @@ class LiveVoicePickerTests(unittest.TestCase):
             if now < 1002.5:
                 return h.sample(1.0)
             if now < 1005.0:
-                return h.sample(0.74)
+                return h.sample(0.74)   # confirms 80% warning #1
             if now < 1007.5:
-                return h.sample(0.84)
+                return h.sample(0.84)   # repair re-arms 80
             if now < 1010.0:
-                return h.sample(0.74)
+                return h.sample(0.74)   # confirms 80% warning #2
+            if now < 1012.5:
+                return h.sample(0.84)   # repair re-arms 80
             if now < 1015.0:
-                return h.sample(0.84)
-            if now < 1017.0:
-                return h.sample(0.74)
+                return h.sample(0.74)   # confirms 80% warning #3
             if now < 1022.0:
-                return h.sample(0.84)
+                return h.sample(0.84)   # stays above 82
             if now < 1032.0:
-                return h.sample(0.90)
+                return h.sample(0.94)   # re-arms 90
             if now < 1034.0:
-                return h.sample(0.84)
-            return h.sample(0.60)
+                return h.sample(0.84)   # confirms 90 after the switch
+            return h.sample(0.60)       # crosses 80 and 70; 60/50 stay armed
 
         def tray_actions(h: LiveHarness):
             now = h.clock.now
@@ -2178,32 +2204,35 @@ class LiveVoicePickerTests(unittest.TestCase):
         self.assertGreater(len({round(u[1], 3) for u in during}), 3)
         live_during = [(t, s) for t, s in h.tray.statuses if 1002.0 <= t < 1032.0]
         self.assertTrue(any(s.endswith("- live") for _, s in live_during))
-        self.assertTrue(any(s.startswith("Shields 74.0% - live") for _, s in live_during))
-        self.assertTrue(any(s.startswith("Shields 90.0% - live") for _, s in live_during))
+        self.assertTrue(any(s.startswith("Shields 84.0% - live") for _, s in live_during))
+        self.assertTrue(any(s.startswith("Shields 94.0% - live") for _, s in live_during))
 
         old, new = h.tts_instances
         self.assertEqual(len(h.tts_instances), 2)
         self.assertEqual(h.make_tts_calls, [("kokoro", "af_bella"), ("kokoro", "bf_emma")])
         old_spoken = [s for s in old.spoken if s[2] < 1025.0]
         self.assertEqual([(t, c) for t, c, _ in old_spoken],
-                         [("Shields 75 percent", esc.ANNOUNCE_SHIELD_WARNING)] * 3)
+                         [("Shields are at 80 percent", esc.ANNOUNCE_SHIELD_WARNING)] * 3)
         self.assertTrue(all(1002.5 < at < 1016.0 for _, _, at in old_spoken))
-        # The 75% callouts around 1002, 1007 and 1015 all happened while the
-        # picker was open, through the old engine.
-        self.assertTrue(all(s.startswith("Shields 75 percent") for s, *_ in h.console.announcements[:3]))
+        # The 80% callouts around 1002.5, 1007.5 and 1012.5 all happened while
+        # the picker was open, through the old engine.
+        self.assertTrue(all(s.startswith("Shields are at 80 percent")
+                            for s, *_ in h.console.announcements[:3]))
         self.assertIn("Speech switched: Kokoro (open source) voice 'bf_emma'", log)
         self.assertIn("Voice updated: engine=kokoro, voice=bf_emma.", log)
 
         # After the picker closed and the new engine was prepared in the
-        # background, new announcements use the new engine. The first drop
-        # after the switch is 84% -> 60%, crossing 75% (already re-armed at
-        # 84%) while 50% stays armed.
-        self.assertTrue(new.spoken, old.spoken)
-        self.assertEqual(new.spoken[0][0], "Shields 75 percent")
-        self.assertEqual(new.spoken[0][1], esc.ANNOUNCE_SHIELD_WARNING)
-        self.assertGreater(new.spoken[0][2], 1034.0)
+        # background, new announcements use the new engine. The 94% stretch
+        # re-armed 90%; the post-switch 84% drop confirms 90%, then 60%
+        # crosses 80%, 70% and 60% while 50% stays armed.
+        self.assertEqual([(t, c) for t, c, _ in new.spoken],
+                         [("Shields are at 90 percent", esc.ANNOUNCE_SHIELD_WARNING),
+                          ("Shields are at 60 percent", esc.ANNOUNCE_SHIELD_WARNING)])
+        self.assertGreater(new.spoken[0][2], 1032.0)
+        self.assertLess(new.spoken[0][2], 1034.0)
+        self.assertGreater(new.spoken[1][2], 1034.0)
         self.assertEqual([s[0] for s in old.spoken],
-                         ["Shields 75 percent"] * 3)
+                         ["Shields are at 80 percent"] * 3)
 
         # Old engine was retired only after the new one was ready; new engine
         # closed at shutdown.
@@ -2244,7 +2273,7 @@ class LiveVoicePickerTests(unittest.TestCase):
         old, failed = h.tts_instances
         self.assertEqual(len(h.tts_instances), 2)
         self.assertTrue(failed.closed)         # failed engine was cleaned up
-        self.assertIn("Shields 75 percent",
+        self.assertIn("Shields are at 80 percent",
                       [s[0] for s in old.spoken if s[2] >= 1003.0])
         self.assertTrue(old.closed)
         # Old engine was kept through the failure, only closed at shutdown.

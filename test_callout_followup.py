@@ -21,7 +21,7 @@ import ed_shield_callout as app
 import test_stability_1_5_5 as sim
 
 
-OFFLINE = app.DEFAULT_PHRASES["0"]
+LOW_SHIELD = app.DEFAULT_PHRASES["10"]
 
 
 class HeadlessHud(app.HudOverlay):
@@ -77,13 +77,15 @@ class FollowupLiveTests(unittest.TestCase):
 
         h = sim.LiveHarness(self, script, quit_at=1000.75)
         spoken = self.run_held(h)
-        self.assertIn(OFFLINE, [a[0] for a in h.console.announcements])
+        self.assertIn(LOW_SHIELD, [a[0] for a in h.console.announcements])
         return h.hud._snapshot(), spoken
 
     def test_same_ship_retains_offline_and_critical_hull_speech(self):
         snap, spoken = self.after_collapse(hull=0.49)
-        self.assertEqual(snap.toast_text, OFFLINE)
-        self.assertEqual(spoken, ["Previous line", OFFLINE, app.DEFAULT_HULL_PHRASES["50"]])
+        self.assertEqual(snap.toast_text, app.DEFAULT_HULL_PHRASE.format(pct="50"))
+        self.assertEqual(spoken, ["Previous line",
+                                  app.DEFAULT_HULL_PHRASE.format(pct="50"),
+                                  LOW_SHIELD])
 
     def test_ship_change_clears_previous_toast(self):
         snap, _ = self.after_collapse(swap=True)
@@ -92,11 +94,11 @@ class FollowupLiveTests(unittest.TestCase):
 
     def test_ship_change_discards_previous_queued_combat_speech(self):
         _, spoken = self.after_collapse(swap=True)
-        self.assertNotIn(OFFLINE, spoken)
+        self.assertNotIn(LOW_SHIELD, spoken)
 
     def test_offline_toast_preserves_independent_hull_highlight(self):
         snap, _ = self.after_collapse(hull=0.49)
-        self.assertEqual(snap.toast_text, OFFLINE)
+        self.assertEqual(snap.toast_text, app.DEFAULT_HULL_PHRASE.format(pct="50"))
         self.assertEqual(snap.hull_hot, 50.0)
 
     def test_tray_tracks_valid_readings_with_console_status_disabled(self):
@@ -136,8 +138,8 @@ class FollowupLiveTests(unittest.TestCase):
         h.tray_actions = lambda ctx: "voice" if ctx.ticks == 6 else default_actions(ctx)
         spoken = self.run_held(h)
         self.assertEqual(len(h.tts_instances), 2)
-        self.assertIn(OFFLINE, [a[0] for a in h.console.announcements])
-        self.assertEqual(spoken.count(OFFLINE), 1, spoken)
+        self.assertIn(LOW_SHIELD, [a[0] for a in h.console.announcements])
+        self.assertEqual(spoken.count(LOW_SHIELD), 1, spoken)
 
 
 class FollowupLifecycleTests(unittest.TestCase):

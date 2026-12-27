@@ -15,14 +15,12 @@ Requires Windows 10/11 (64-bit) and Python 3.12 (64-bit).
 > pointing you to Releases.)
 
 Speaks your Elite Dangerous shield percentage and warnings out loud while you
-fly: **"Shields 75 percent"**, **"Shields 50 percent"**, **"Warning, shields
-have dropped to 25 percent."**, **"Warning, shields have dropped to 10
-percent."**, a live countdown from 9% down to 1% with **"Warning, shields
-have dropped to 5 percent."** at 5% and **"Shields offline. Take evasive
-maneuvers."** at 0%, then **"Shields restored to 25 / 50 / 75 percent."** and **"Shields
-fully restored."** as they regenerate. Hull damage gets its own callouts too:
-**"Hull 75 percent."**, **"Hull 50 percent. Retreat recommended."**, **"Hull 25 /
-10 / 5 percent."**
+fly: **"Shields are at 90 percent"**, **"Shields are at 80 percent"**, then
+every 10% step down through **"Shields are at 10 percent"**, followed by
+**"Shields restored to 25 / 50 / 75 percent."** and **"Shields fully
+restored."** as they regenerate. Hull damage gets its own callouts in the same
+10% steps: **"Hull is at 90 percent"** down through **"Hull is at 10
+percent"**.
 The game only announces shields online / offline; this tool reads the live
 shield and hull ratios from the game process (read-only, no injection, no
 memory writes) and calls out thresholds as they cross them. An optional
@@ -121,7 +119,7 @@ python ed_shield_callout.py --pick-voice
 python ed_shield_callout.py --test-tts
 python ed_shield_callout.py --voice emma --test-tts
 python ed_shield_callout.py --list-voices
-python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,4.5*2,0*2,25*2,100*2" --speak
+python ed_shield_callout.py --simulate "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2,25*2,50*2,75*2,100*2" --speak
 ```
 
 ---
@@ -135,11 +133,11 @@ python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,4.5*2,0*2,25*2,
 | `python ed_shield_callout.py` | Live mode in the current console: attach to the game and call out shield thresholds. |
 | `--diagnose` | Dump process, build SHA-256, Status.json, live StatusManager, FuelManager/DefenceSystem slots and the lock result. Run this first if live mode cannot lock. |
 | `--once [--wait N]` | Wait up to N seconds (default 10) for one valid reading, print shield/hull %, exit. |
-| `--simulate "100,74*3,49*2,24*2"` | Offline state-machine test. Values are percentages; `value*N` repeats a value N times. Add `--speak` to actually play announcements. |
-| `--simulate-hull "100,74*2,49*2,24*2,9*2,4*2"` | Offline hull-alert test: comma-separated hull percentages (two polls each by default, so each level speaks). Add `--speak` to hear them. |
+| `--simulate "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2"` | Offline state-machine test. Values are percentages; `value*N` repeats a value N times. Add `--speak` to actually play announcements. |
+| `--simulate-hull "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2"` | Offline hull-alert test: comma-separated hull percentages (two polls each by default, so each level speaks). Add `--speak` to hear them. |
 | `--pick-voice` | Interactive voice picker: browse by language/gender, audition voices with real callouts, save the chosen one to `config.json`. `choose_voice.bat` runs this. |
 | `--voice NAME` | Use a different voice for one run without changing `config.json`. Accepts the full name (`af_heart`) or a unique suffix (`heart`, `emma`, `bella`). |
-| `--test-tts` | Speak the first three configured callouts (75%, 50%, 25%) through the configured engine and exit. |
+| `--test-tts` | Speak the first three configured callouts (90%, 80%, 70% by default) through the configured engine and exit. |
 | `--list-voices` | List Kokoro voices in `tts/kokoro`, Piper voices in `tts/voices`, and optional legacy SAPI voices. |
 | `--no-tts` | Print announcements only, no speech. |
 | `--hud` / `--no-hud` | Force the HUD overlay on / off for this run (overrides `hud.enabled`). |
@@ -147,7 +145,7 @@ python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,4.5*2,0*2,25*2,
 | `--move-hud` | Show the HUD panel in move mode: drag it anywhere on screen, right-click the panel to save `hud.position` / `hud.x` / `hud.y` to `config.json` and exit. |
 | `--tray` / `--no-tray` | Show the tray icon even in a console / suppress it. It is automatic when running without a console (`pythonw.exe`, `ED-Shield-Callout.exe`). |
 | `--quiet` / `--verbose` | Less / more console output (announcements are always printed). |
-| `--thresholds "90,75,50,25"` | Override thresholds for this run. |
+| `--thresholds "90,80,70,60,50"` | Override thresholds for this run. |
 | `--confirm-samples N` | Override how many consecutive polls below a threshold are required. |
 | `--config PATH` | Use a specific config JSON (default: `config.json` next to the script). |
 | `--log-file PATH` | Append console output to a log file. |
@@ -191,19 +189,25 @@ desktop shortcut fallback do the same thing from Python.
 
 ## How the callouts behave
 
-**Warnings (shields falling)** - default thresholds `75, 50, 25, 10, 9, 8, 7,
-6, 5, 4, 3, 2, 1, 0`:
+**Warnings (shields falling)** - default thresholds `90, 80, 70, 60, 50, 40, 30,
+20, 10`:
 
 | Crossing down | Spoken line |
 |---|---|
-| 75% | "Shields 75 percent" |
-| 50% | "Shields 50 percent" |
-| 25% | "Warning, shields have dropped to 25 percent." |
-| 10% | "Warning, shields have dropped to 10 percent." |
-| 9% - 6% | "Shields 9 percent" ... "Shields 6 percent" |
-| 5% | "Warning, shields have dropped to 5 percent." |
-| 4% - 1% | "Shields 4 percent" ... "Shields 1 percent" |
-| 0% | "Shields offline. Take evasive maneuvers." |
+| 90% | "Shields are at 90 percent" |
+| 80% | "Shields are at 80 percent" |
+| 70% | "Shields are at 70 percent" |
+| 60% | "Shields are at 60 percent" |
+| 50% | "Shields are at 50 percent" |
+| 40% | "Shields are at 40 percent" |
+| 30% | "Shields are at 30 percent" |
+| 20% | "Shields are at 20 percent" |
+| 10% | "Shields are at 10 percent" |
+
+Reaching 0% is silent by default (the HUD still shows `SHIELDS OFFLINE`, and
+the state machine records shields as down). If you want a spoken offline line,
+add `0` to `thresholds` and `"0"` to `phrases`, or enable the optional
+`announce_down` callout described below.
 
 **Regeneration (shields rising)** - default recovery thresholds `25, 50, 75,
 100`:
@@ -215,22 +219,27 @@ desktop shortcut fallback do the same thing from Python.
 | 75% | "Shields restored to 75 percent." |
 | 100% | "Shields fully restored." |
 
-**Hull alerts (hull falling)** - default hull thresholds `75, 50, 25, 10, 5`:
+**Hull alerts (hull falling)** - default hull thresholds `90, 80, 70, 60, 50,
+40, 30, 20, 10`:
 
 | Crossing down | Spoken line |
 |---|---|
-| 75% | "Hull 75 percent." |
-| 50% | "Hull 50 percent. Retreat recommended." |
-| 25% | "Hull 25 percent." |
-| 10% | "Hull 10 percent." |
-| 5% | "Hull 5 percent." |
+| 90% | "Hull is at 90 percent" |
+| 80% | "Hull is at 80 percent" |
+| 70% | "Hull is at 70 percent" |
+| 60% | "Hull is at 60 percent" |
+| 50% | "Hull is at 50 percent" |
+| 40% | "Hull is at 40 percent" |
+| 30% | "Hull is at 30 percent" |
+| 20% | "Hull is at 20 percent" |
+| 10% | "Hull is at 10 percent" |
 
 - **Per-threshold phrases**: `phrases` maps a percentage to a custom line
-  (`{"75": "Shields 75 percent", ...}`); any threshold without an entry falls
-  back to the `phrase` template (`"Shields {pct} percent"`). Same for
-  `recovery_phrases` / `recovery_phrase` and `hull_phrases` / `hull_phrase`
-  (default `"Hull {pct} percent."`; only `50` has a special default
-  line ending in `"Retreat recommended."`).
+  (`{"90": "Shields are at 90 percent", ...}`); any threshold without an entry
+  falls back to the `phrase` template (`"Shields are at {pct} percent"`). Same
+  for `recovery_phrases` / `recovery_phrase` and `hull_phrases` / `hull_phrase`
+  (default `"Hull is at {pct} percent"`; `hull_phrases` is empty by default, so
+  every hull level uses that template).
 - **Confirmation**: shields or hull must read at or beyond the threshold for
   `confirm_samples` consecutive polls (default 2 at 20 Hz, so ~100 ms) before
   speaking. This rejects single-poll float noise.
@@ -247,50 +256,51 @@ desktop shortcut fallback do the same thing from Python.
   highlights before re-baselining; manual/test speech is kept. Exiting the game
   clears the same before returning to searching.
 - **Bursts**: if one hit crosses several thresholds at once, only the lowest
-  crossed threshold is announced (e.g. 100% -> 0% says "Shields offline. Take
-  evasive maneuvers."; 95% -> 40% says "Shields 50 percent"). Hull works the
-  same way (100% -> 40% says "Hull 50 percent. Retreat
-  recommended."). On regeneration, crossing several recovery thresholds at once
-  announces only the highest.
+  crossed threshold is announced (e.g. 100% -> 0% says "Shields are at 10
+  percent"; 95% -> 40% says "Shields are at 40 percent"). Hull works the same way
+  (100% -> 40% says "Hull is at 40 percent"). On regeneration, crossing several
+  recovery thresholds at once announces only the highest.
 - **Hysteresis**: a warning threshold re-arms only after shields (or hull)
   recover above `threshold + rearm_band` (default `2` points), confirmed over
   `confirm_samples` consecutive polls (so one noisy spike cannot re-arm a
   warning); a recovery threshold re-arms only after shields fall below
-  `threshold - rearm_band`, confirmed the same way. Loitering around 75% or
-  bouncing 75.2 <-> 74.6 does not repeat either callout.
+  `threshold - rearm_band`, confirmed the same way. Loitering around a
+  threshold (e.g. 80%) or bouncing 80.2 <-> 79.6 does not repeat either callout.
 - **Hull alerts are warning-only and independent**: there are no "hull
   restored" callouts; repairing hull above `threshold + rearm_band` silently
-  re-arms the alert (so the 50% line speaks again if you take another hit down
-  to 50% later). Shield hits never consume a hull alert and vice versa. Set
+  re-arms the alert (so the 80% line speaks again if you take another hit down
+  to 80% later). Shield hits never consume a hull alert and vice versa. Set
   `"hull_thresholds": []` to turn hull callouts off.
-- **Fast countdown pacing**: `tts.drop_stale` (default `true`) keeps the
-  speaker from falling behind. Each announcement carries a structured category
-  (shields offline, critical hull, shield warning, hull warning, recovery,
-  countdown, manual/test speech): a newer line replaces only older queued lines
-  it supersedes, never one that is already playing. Critical shields-offline and
-  critical hull alerts are never dropped by routine speech or by each other;
-  hull warnings never erase shield warnings (and vice versa); a newer countdown
-  replaces an older queued countdown; reaching 0% clears obsolete queued
-  shield warnings/countdowns/recoveries; recovery lines never suppress pending
-  critical warnings. Pending lines play highest-priority first, so the most
-  important warning survives a busy speaker. The console still prints every
-  line. Set `"drop_stale": false` to speak every queued line in FIFO order.
-  All phrases are also pre-rendered into `tts/cache/` in the background after
-  launch, so once cached a callout starts playing immediately. A live voice
-  switch waits until the old engine has finished its current line and drained
-  its queue, so pending critical announcements are preserved and two voices
-  never overlap. Each synthesis request gets a unique temporary WAV path (per
-  engine and request) and cache stores use unique `.part` staging files, so an
-  engine pre-rendering in the background can never overwrite or delete the
-  other engine's uncached alert; final cache keys stay stable. A forced close
-  cancels a stalled synthesis request (including background cache
-  pre-rendering) promptly instead of waiting out the synthesis timeout, cleans
-  up the worker/streams/temp file, and never caches a cancelled request;
-  `close(drain=True)` still lets already-playing and queued speech finish (up
-  to its timeout) before cancelling anything left over.
-- **Legacy shields-down callout**: `announce_down: true` still adds the old
-  `down_phrase` at `<= down_epsilon` on top of threshold `0` (off by default;
-  the `0%` entry in `thresholds`/`phrases` covers shields offline now).
+- **Fast bursts**: `tts.drop_stale` (default `true`) keeps the speaker from
+  falling behind during a rapid collapse. Each announcement carries a structured
+  category (shields offline, critical hull, shield warning, hull warning,
+  recovery, countdown, manual/test speech): a newer line replaces only older
+  queued lines it supersedes, never one that is already playing. Critical
+  shields-offline and critical hull alerts (hull at or below 50%) are never
+  dropped by routine speech or by each other; hull warnings never erase shield
+  warnings (and vice versa); a newer countdown (custom sub-10% thresholds
+  without their own phrase) replaces an older queued countdown; a configured 0%
+  offline line clears obsolete queued shield warnings/countdowns/recoveries;
+  recovery lines never suppress pending critical warnings. Pending lines play
+  highest-priority first, so the most important warning survives a busy
+  speaker. The console still prints every line. Set `"drop_stale": false` to
+  speak every queued line in FIFO order. All phrases are also pre-rendered into
+  `tts/cache/` in the background after launch, so once cached a callout starts
+  playing immediately. A live voice switch waits until the old engine has
+  finished its current line and drained its queue, so pending critical
+  announcements are preserved and two voices never overlap. Each synthesis
+  request gets a unique temporary WAV path (per engine and request) and cache
+  stores use unique `.part` staging files, so an engine pre-rendering in the
+  background can never overwrite or delete the other engine's uncached alert;
+  final cache keys stay stable. A forced close cancels a stalled synthesis
+  request (including background cache pre-rendering) promptly instead of
+  waiting out the synthesis timeout, cleans up the worker/streams/temp file, and
+  never caches a cancelled request; `close(drain=True)` still lets
+  already-playing and queued speech finish (up to its timeout) before cancelling
+  anything left over.
+- **Optional shields-down callout**: `announce_down: true` still adds the old
+  `down_phrase` at `<= down_epsilon` (off by default; add a `0` entry in
+  `thresholds`/`phrases` if you want a spoken 0% line instead).
 
 ---
 
@@ -360,16 +370,19 @@ accurate source is the player ship's `DefenceSystem` component inside
 
 ```json
 {
-  "thresholds": [75, 50, 25, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+  "thresholds": [90, 80, 70, 60, 50, 40, 30, 20, 10],
   "phrases": {
-    "75": "Shields 75 percent",
-    "50": "Shields 50 percent",
-    "25": "Warning, shields have dropped to 25 percent.",
-    "10": "Warning, shields have dropped to 10 percent.",
-    "5": "Warning, shields have dropped to 5 percent.",
-    "0": "Shields offline. Take evasive maneuvers."
+    "90": "Shields are at 90 percent",
+    "80": "Shields are at 80 percent",
+    "70": "Shields are at 70 percent",
+    "60": "Shields are at 60 percent",
+    "50": "Shields are at 50 percent",
+    "40": "Shields are at 40 percent",
+    "30": "Shields are at 30 percent",
+    "20": "Shields are at 20 percent",
+    "10": "Shields are at 10 percent"
   },
-  "phrase": "Shields {pct} percent",
+  "phrase": "Shields are at {pct} percent",
   "recovery_thresholds": [25, 50, 75, 100],
   "recovery_phrase": "Shields restored to {pct} percent.",
   "recovery_phrases": {
@@ -381,11 +394,9 @@ accurate source is the player ship's `DefenceSystem` component inside
   "announce_down": false,
   "down_phrase": "Shields down",
   "down_epsilon": 0.5,
-  "hull_thresholds": [75, 50, 25, 10, 5],
-  "hull_phrase": "Hull {pct} percent.",
-  "hull_phrases": {
-    "50": "Hull 50 percent. Retreat recommended."
-  },
+  "hull_thresholds": [90, 80, 70, 60, 50, 40, 30, 20, 10],
+  "hull_phrase": "Hull is at {pct} percent",
+  "hull_phrases": {},
   "fuel_check_interval_s": 0.5,
   "journal_dir": "",
   "log_file": "",
@@ -421,19 +432,19 @@ accurate source is the player ship's `DefenceSystem` component inside
 
 | Key | Meaning |
 |---|---|
-| `thresholds` | Warning percentages (0..99) announced as shields fall, e.g. `[90, 75, 50, 25]`. Sorted/deduped. `0` is the shields-offline trigger. |
+| `thresholds` | Warning percentages (0..99) announced as shields fall, e.g. `[90, 80, 70, 60, 50, 40, 30, 20, 10]`. Sorted/deduped. Adding `0` makes it an explicit shields-offline trigger. |
 | `phrases` | Optional map `percentage -> spoken line` for warning thresholds. May use `{pct}`. Missing entries use `phrase`. |
-| `phrase` | Fallback warning template; `{pct}` is replaced with the threshold. |
+| `phrase` | Fallback warning template (default `"Shields are at {pct} percent"`); `{pct}` is replaced with the threshold. |
 | `recovery_thresholds` | Percentages (0..100) announced as shields rise while regenerating. `[]` disables recovery callouts. |
 | `recovery_phrases` | Optional map `percentage -> spoken line` for recovery thresholds. Missing entries use `recovery_phrase`. |
 | `recovery_phrase` | Fallback recovery template; `{pct}` is replaced with the threshold. |
 | `rearm_band` | Hysteresis band in percentage points (0..25). Shield warnings and hull alerts re-arm above `threshold + band`; recovery thresholds re-arm below `threshold - band`. `0` means re-arm immediately on the other side. |
 | `confirm_samples` | Consecutive polls at or beyond a threshold before announcing (1..50), for shields and hull. |
 | `poll_hz` | Memory polls per second (1..100; default 20). |
-| `announce_down`, `down_phrase`, `down_epsilon` | Optional legacy "shields down" callout at <= `down_epsilon` percent (off by default; threshold `0` already announces shields offline). |
-| `hull_thresholds` | Hull percentages (0..99) announced as hull falls, e.g. `[75, 50, 25, 10, 5]`. Sorted/deduped. `[]` disables hull alerts. |
-| `hull_phrases` | Optional map `percentage -> spoken line` for hull alerts. May use `{pct}`. Missing entries use `hull_phrase`. |
-| `hull_phrase` | Fallback hull alert template; `{pct}` is replaced with the threshold (default `"Hull {pct} percent."`). |
+| `announce_down`, `down_phrase`, `down_epsilon` | Optional legacy "shields down" callout at <= `down_epsilon` percent (off by default; add a `0` entry in `thresholds`/`phrases` for a spoken 0% line). |
+| `hull_thresholds` | Hull percentages (0..99) announced as hull falls, e.g. `[90, 80, 70, 60, 50, 40, 30, 20, 10]`. Sorted/deduped. `[]` disables hull alerts. |
+| `hull_phrases` | Optional map `percentage -> spoken line` for hull alerts. May use `{pct}`. Missing entries use `hull_phrase`. Empty by default. |
+| `hull_phrase` | Fallback hull alert template (default `"Hull is at {pct} percent"`); `{pct}` is replaced with the threshold. |
 | `fuel_check_interval_s` | How often to re-verify the FuelManager slot against live fuel (0.1..10 s). |
 | `journal_dir` | Empty = `%USERPROFILE%\Saved Games\Frontier Developments\Elite Dangerous`. |
 | `log_file` | Empty = no log file; otherwise append console output there. |
@@ -443,7 +454,7 @@ accurate source is the player ship's `DefenceSystem` component inside
 | `tts.dir` | Folder holding `kokoro/`, `voices/`, `pylibs/`, `cache/` and the `*_worker.py` scripts; relative to the script unless absolute. |
 | `tts.rate` | `-10..10`; for Kokoro maps to speed `1.0 + 0.05*rate` (+2 = 1.10 faster, -2 = 0.90 slower); for Piper to length scale `1.0 - 0.05*rate`. |
 | `tts.volume` | `0..100` output volume multiplier. |
-| `tts.drop_stale` | `true` (default): priority-aware queue - a newer announcement replaces only older queued lines it supersedes (e.g. countdown replaces countdown, shields offline clears queued shield warnings/countdowns) while critical alerts are never discarded; remaining queued lines play highest-priority first. `false`: speak every queued line in FIFO order. |
+| `tts.drop_stale` | `true` (default): priority-aware queue - a newer announcement replaces only older queued lines it supersedes (e.g. a newer shield warning replaces older queued warnings, a configured 0% offline line clears queued shield warnings) while critical alerts are never discarded; remaining queued lines play highest-priority first. `false`: speak every queued line in FIFO order. |
 | `display.status_line`, `display.status_interval_s` | Periodic console status line (shields, hull, shield MJ, ShieldsUp, fuel, armed warning thresholds, armed recovery thresholds). The tray status icon still refreshes on `status_interval_s` when `status_line` is `false`. |
 | `hud.enabled` | Show the on-screen HUD overlay (default `true`; Windows only, Pillow is bundled). |
 | `hud.position` | `"anchor"` (default: place it with `hud.anchor` + margins) or `"free"` (place it at the exact `hud.x` / `hud.y` pixel saved by dragging). |
@@ -469,9 +480,10 @@ into the game, never takes focus and never intercepts clicks.
 - **Searching** (game not running / not locked yet): dim panel with
   `SEARCHING FOR SHIP` and `WAITING for Elite Dangerous`.
 - **Cruising:** big live shield %, current / max MJ, segmented shield bar with
-  tick marks at the major thresholds (75 / 50 / 25 / 10), hull bar with tick
-  marks at every `hull_thresholds` level (75 / 50 / 25 / 10 / 5 by default),
-  and the `ARMED` / `RESTORE` threshold lists from the state machine.
+  tick marks at the configured warning thresholds at or above 10% (the
+  `90 / 80 / 70 / 60 / 50 / 40 / 30 / 20 / 10` deciles by default), hull bar
+  with tick marks at every `hull_thresholds` level (the same 10% steps by
+  default), and the `ARMED` / `RESTORE` threshold lists from the state machine.
 - **Warning levels (<= 25% or shields offline):** the panel turns red; the
   crossed threshold tick lights up red.
 - **Hull alerts:** a hull warning is spoken in the same voice and shown as a
@@ -485,8 +497,9 @@ into the game, never takes focus and never intercepts clicks.
   `toast_seconds` - red for shield and hull warnings (`SHIELD WARNING` /
   `HULL WARNING`), cyan for recovery (`SHIELD RECOVERY`) - with a progress
   strip. When announcements overlap, the toast for the most important warning
-  stays up (shields offline > critical hull > shield warning > hull warning >
-  recovery > countdown), so a later routine line cannot hide a critical alert.
+  stays up (shields offline > critical hull at or below 50% > shield warning >
+  hull warning > recovery > countdown), so a later routine line cannot hide a
+  critical alert.
   Threshold highlights (shield tick, hull tick/red hull bar) update
   independently of which toast wins the banner: an offline toast does not hide
   a crossed hull tick, and vice versa. A ship/session change clears the toast
@@ -593,17 +606,18 @@ tts/
 - **Pre-render cache**: every configured callout (shield warnings + hull alerts
   + recovery lines) is synthesized once in the background after launch and
   stored in `tts/cache/` keyed by engine, voice, speed, volume and text. On the
-  first run that takes roughly 40-60 s for the 23 default phrases; after that
+  first run that takes roughly 40-58 s for the 22 default phrases (9 shield
+  warnings + 9 hull alerts + 4 recovery lines); after that
   they are loaded straight from disk and playback starts instantly with no
   synthesis delay.
   Live announcements always take priority over background pre-rendering.
   Cache files are written through unique `.part` staging names and atomically
   renamed, so concurrent/background renders of the same phrase cannot collide.
   Deleting `tts/cache/` is safe - it rebuilds itself.
-- **Fast countdowns**: warnings from 10% down to 0% can fire several times per
-  second during a burst. `tts.drop_stale` (default `true`) keeps the speaker
+- **Fast bursts**: a single hit can cross several warning levels at once (e.g.
+  100% down to 0%). `tts.drop_stale` (default `true`) keeps the speaker
   current with a priority-aware queue (see **How the callouts behave**): obsolete
-  queued countdowns are replaced, critical shields-offline and critical hull
+  queued warning lines are replaced, critical shields-offline and critical hull
   alerts are never dropped by routine speech, the line already playing is never
   cut off, and the console still prints every triggered line.
 - **Rate**: `tts.rate` maps to Kokoro's `speed` (`1.0 + 0.05*rate`, clamped to
@@ -628,7 +642,7 @@ ED-Shield-Callout.exe --pick-voice
 The picker groups voices by language and gender, plus any Piper voices you
 have installed. Pick a group number (or type a voice name like `bella` or
 `emma` straight at the main menu), and it speaks real callouts in that voice
-("Shields 75 percent. Shields 50 percent. Warning, shields have dropped to 25
+("Shields are at 90 percent. Shields are at 80 percent. Shields are at 70
 percent." - or the same line in Spanish/French/Hindi/Italian/Japanese/
 Portuguese/Mandarin for those voices). Controls while auditioning:
 
@@ -743,7 +757,8 @@ for the system default. It is not used by default.
   and it only composites over Borderless / Windowed Elite - exclusive
   fullscreen bypasses desktop composition. Run `--hud-preview` to test it
   without the game.
-- **No callouts but status line shows shields**: shields may be above 75%, or
+- **No callouts but status line shows shields**: shields may be at or above 90%
+  still (or above the highest armed threshold), or
   the threshold was already crossed before locking / after a ship change. The
   status line shows `armed: ...` so you can see which thresholds will speak
   next. Use `--simulate` to verify the state machine independently of the game.
@@ -782,11 +797,11 @@ for the system default. It is not used by default.
 
 ```powershell
 python -B -m unittest -v test_ed_shield_callout test_stability_1_5_5 test_callout_followup test_callout_edge_cases
-python ed_shield_callout.py --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
-python ed_shield_callout.py --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --no-tts
+python ed_shield_callout.py --simulate "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2,0*2,25*2,50*2,75*2,100*2" --no-tts
+python ed_shield_callout.py --simulate-hull "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2" --no-tts
 ```
 
-Together the four unit-test files contain **206 offline tests**: 100 in
+Together the four unit-test files contain **208 offline tests**: 102 in
 `test_ed_shield_callout.py`, 94 in `test_stability_1_5_5.py`, 9 in
 `test_callout_followup.py` (the follow-up suite originally run against commit
 `8ffcd55`) and 3 in `test_callout_edge_cases.py` (the edge-case follow-up
@@ -795,9 +810,9 @@ suite).
 `test_stability_1_5_5.py` is the v1.5.5 stability/reliability regression suite
 (94 tests): failed StatusManager reads (MemoryReadError) without a crash and
 with cache reacquisition, priority-aware speech queue with a busy worker
-(simultaneous shields-offline + hull warning, rapid 10..1,0 countdown, hull
-100->4, recovery during pending critical hull warnings), single-sample rearm
-rejection for shields/hull/recovery/shields-down, telemetry freshness
+(simultaneous low-shields warning + hull warning, rapid 90..10 decile cascade,
+burst to 0%, hull 100->10, recovery during pending critical hull warnings),
+single-sample rearm rejection for shields/hull/recovery/shields-down, telemetry freshness
 (1-2 missed polls tolerated, 30 s gap -> HUD/tray leave live, auto recovery,
 long stall between two valid readings only clears pending confirmations, ship
 change re-baseline), non-blocking voice picker with a 30 s simulated session
@@ -822,19 +837,22 @@ cache-pre-render synthesis without caching or leaving temp files, and
 normal draining of playing/queued speech on `close(drain=True)`.
 
 `test_callout_followup.py` adds 9 end-to-end simulated live-loop checks for the
-same behaviours (including switching voices while an offline alert is still
+same behaviours (including switching voices while a low-shields warning is still
 queued, rotation ordering, and cancelling a worker that never becomes ready).
 `test_callout_edge_cases.py` adds 3 offline checks: missing active journal does
 not replay an older archive, an old voice's uncached output survives a new
 voice's overlapping pre-render, and forced `close(drain=False)` interrupts a
 stalled post-startup pre-render with an instantly terminable fake worker.
 
-The 100 unit tests in `test_ed_shield_callout.py` cover the Cobra XOR-float decoder, fuel/defence/status
+The 102 unit tests in `test_ed_shield_callout.py` cover the Cobra XOR-float decoder, fuel/defence/status
 parsers, the threshold state machine (baseline, confirmation, burst crossing,
-hysteresis, shields-down, per-threshold warning phrases, the 10%..0% countdown
-and the 25%/50%/75%/100% recovery callouts with their own hysteresis, plus
-hull alerts: the 75/50/25/10/5 cascade with "retreat recommended" at 50%,
-lowest-crossed-only bursts, confirmation, hysteresis and repair re-arm, silent
+hysteresis, optional shields-down, per-threshold warning phrases, the default
+90/80/70/60/50/40/30/20/10 decile warnings and their hysteresis, burst to the
+lowest crossed threshold (10% when falling to 0%), custom 9..1/0 countdown
+thresholds, and the 25%/50%/75%/100% recovery callouts with their own hysteresis,
+plus hull alerts: the 90/80/70/60/50/40/30/20/10 cascade using "Hull is at N
+percent", lowest-crossed-only bursts, confirmation, hysteresis and repair
+re-arm, silent
 mid-fight baseline, missing-hull baseline on the first valid reading,
 independent shield/hull armed state, custom hull phrases and disabling, and
 `--simulate-hull`), the memory reader with a synthetic game memory image (NPC vs player

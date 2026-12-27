@@ -251,19 +251,19 @@ class ThresholdStateTests(unittest.TestCase):
         st = self.make()
         self.assertEqual(self.feed(st, 100), [])  # baseline
         self.assertEqual(self.feed(st, 74), [])
-        self.assertEqual(self.feed(st, 74), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 74), ["Shields are at 75 percent"])
         self.assertEqual(self.feed(st, 73, 5), [])  # consumed
         self.assertEqual(self.feed(st, 49), [])
-        self.assertEqual(self.feed(st, 49), ["Shields 50 percent"])
+        self.assertEqual(self.feed(st, 49), ["Shields are at 50 percent"])
         self.assertEqual(self.feed(st, 24), [])
-        self.assertEqual(self.feed(st, 24), ["Shields 25 percent"])
+        self.assertEqual(self.feed(st, 24), ["Shields are at 25 percent"])
         self.assertEqual(self.feed(st, 0, 5), [])
         self.assertEqual(st.armed_list(), [])
 
     def test_hysteresis_requires_rearm_above_band(self) -> None:
         st = self.make()
         self.feed(st, 100)
-        self.assertEqual(self.feed(st, 74, 2), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 74, 2), ["Shields are at 75 percent"])
         # Recovering to 76-77% is inside the 2% band -> still disarmed
         self.feed(st, 76, 3)
         self.assertEqual(self.feed(st, 74, 4), [])
@@ -275,7 +275,7 @@ class ThresholdStateTests(unittest.TestCase):
         self.assertEqual(self.feed(st, 74, 2), [])  # a single 78% spike did not re-arm
         self.feed(st, 78, 2)
         self.assertIn(75.0, st.armed_list())
-        self.assertEqual(self.feed(st, 74, 2), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 74, 2), ["Shields are at 75 percent"])
 
     def test_single_sample_flicker_ignored(self) -> None:
         st = self.make()
@@ -283,12 +283,12 @@ class ThresholdStateTests(unittest.TestCase):
         self.assertEqual(self.feed(st, 74), [])
         self.assertEqual(self.feed(st, 80), [])  # back above; pending reset
         self.assertEqual(self.feed(st, 74), [])
-        self.assertEqual(self.feed(st, 74), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 74), ["Shields are at 75 percent"])
 
     def test_burst_crosses_several_thresholds_announces_lowest(self) -> None:
         st = self.make()
         self.feed(st, 95)
-        self.assertEqual(self.feed(st, 40, 2), ["Shields 50 percent"])
+        self.assertEqual(self.feed(st, 40, 2), ["Shields are at 50 percent"])
         # Both 75 and 50 were consumed by the single burst; only 25 is still armed.
         self.assertEqual(st.armed_list(), [25.0])
         # Recovering to 70% re-arms 50 (needs > 52) but not 75 (needs > 77).
@@ -303,25 +303,25 @@ class ThresholdStateTests(unittest.TestCase):
         st = self.make()
         self.assertEqual(self.feed(st, 60), [])  # baseline: only 50 and 25 armed
         self.assertEqual(sorted(st.armed_list(), reverse=True), [50.0, 25.0])
-        self.assertEqual(self.feed(st, 49, 2), ["Shields 50 percent"])
+        self.assertEqual(self.feed(st, 49, 2), ["Shields are at 50 percent"])
         # 76% is inside the re-arm band (< 77%) -> 75 stays disarmed
         self.feed(st, 76, 2)
         self.assertEqual(self.feed(st, 74, 2), [])
         # 78% is above 75 + 2 -> 75 re-arms after confirm_samples and announces on the next drop
         self.feed(st, 78, 2)
-        self.assertEqual(self.feed(st, 74, 2), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 74, 2), ["Shields are at 75 percent"])
 
     def test_confirm_samples_one(self) -> None:
         st = self.make(confirm_samples=1)
         self.feed(st, 100)
-        self.assertEqual(self.feed(st, 74), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 74), ["Shields are at 75 percent"])
 
     def test_announce_down_and_rearm(self) -> None:
         st = self.make(announce_down=True, down_epsilon=0.5)
         self.feed(st, 100)
-        self.assertEqual(self.feed(st, 70, 2), ["Shields 75 percent"])
-        self.assertEqual(self.feed(st, 49, 2), ["Shields 50 percent"])
-        self.assertEqual(self.feed(st, 0, 2), ["Shields 25 percent", "Shields down"])
+        self.assertEqual(self.feed(st, 70, 2), ["Shields are at 75 percent"])
+        self.assertEqual(self.feed(st, 49, 2), ["Shields are at 50 percent"])
+        self.assertEqual(self.feed(st, 0, 2), ["Shields are at 25 percent", "Shields down"])
         self.assertEqual(self.feed(st, 0, 3), [])
         self.feed(st, 2, 2)  # below 0.5 + 2.0 = 2.5% -> not re-armed
         self.assertEqual(self.feed(st, 0, 2), [])
@@ -353,55 +353,103 @@ class WarningRecoveryTests(unittest.TestCase):
     def test_default_phrase_table(self) -> None:
         st = _default_state()
         self.assertEqual(st.all_phrases(), [
-            "Shields 75 percent",
-            "Shields 50 percent",
-            "Warning, shields have dropped to 25 percent.",
-            "Warning, shields have dropped to 10 percent.",
-            "Shields 9 percent",
-            "Shields 8 percent",
-            "Shields 7 percent",
-            "Shields 6 percent",
-            "Warning, shields have dropped to 5 percent.",
-            "Shields 4 percent",
-            "Shields 3 percent",
-            "Shields 2 percent",
-            "Shields 1 percent",
-            "Shields offline. Take evasive maneuvers.",
-            "Hull 75 percent.",
-            "Hull 50 percent. Retreat recommended.",
-            "Hull 25 percent.",
-            "Hull 10 percent.",
-            "Hull 5 percent.",
+            "Shields are at 90 percent",
+            "Shields are at 80 percent",
+            "Shields are at 70 percent",
+            "Shields are at 60 percent",
+            "Shields are at 50 percent",
+            "Shields are at 40 percent",
+            "Shields are at 30 percent",
+            "Shields are at 20 percent",
+            "Shields are at 10 percent",
+            "Hull is at 90 percent",
+            "Hull is at 80 percent",
+            "Hull is at 70 percent",
+            "Hull is at 60 percent",
+            "Hull is at 50 percent",
+            "Hull is at 40 percent",
+            "Hull is at 30 percent",
+            "Hull is at 20 percent",
+            "Hull is at 10 percent",
             "Shields restored to 25 percent.",
             "Shields restored to 50 percent.",
             "Shields restored to 75 percent.",
             "Shields fully restored.",
         ])
 
-    def test_full_downward_countdown(self) -> None:
+    def test_full_downward_ladder(self) -> None:
         st = _default_state()
         self.assertEqual(self.feed(st, 100), [])  # baseline
-        self.assertEqual(self.feed(st, 74), ["Shields 75 percent"])
-        self.assertEqual(self.feed(st, 49), ["Shields 50 percent"])
-        self.assertEqual(self.feed(st, 24), ["Warning, shields have dropped to 25 percent."])
-        self.assertEqual(self.feed(st, 9.5), ["Warning, shields have dropped to 10 percent."])
-        self.assertEqual(self.feed(st, 8.5), ["Shields 9 percent"])
-        self.assertEqual(self.feed(st, 7.5), ["Shields 8 percent"])
-        self.assertEqual(self.feed(st, 6.5), ["Shields 7 percent"])
-        self.assertEqual(self.feed(st, 5.5), ["Shields 6 percent"])
-        self.assertEqual(self.feed(st, 4.5), ["Warning, shields have dropped to 5 percent."])
-        self.assertEqual(self.feed(st, 3.5), ["Shields 4 percent"])
-        self.assertEqual(self.feed(st, 2.5), ["Shields 3 percent"])
-        self.assertEqual(self.feed(st, 1.5), ["Shields 2 percent"])
-        self.assertEqual(self.feed(st, 0.5), ["Shields 1 percent"])
-        self.assertEqual(self.feed(st, 0.0), ["Shields offline. Take evasive maneuvers."])
+        self.assertEqual(self.feed(st, 84), ["Shields are at 90 percent"])
+        self.assertEqual(self.feed(st, 74), ["Shields are at 80 percent"])
+        self.assertEqual(self.feed(st, 64), ["Shields are at 70 percent"])
+        self.assertEqual(self.feed(st, 54), ["Shields are at 60 percent"])
+        self.assertEqual(self.feed(st, 44), ["Shields are at 50 percent"])
+        self.assertEqual(self.feed(st, 34), ["Shields are at 40 percent"])
+        self.assertEqual(self.feed(st, 24), ["Shields are at 30 percent"])
+        self.assertEqual(self.feed(st, 14), ["Shields are at 20 percent"])
+        self.assertEqual(self.feed(st, 4), ["Shields are at 10 percent"])
+        self.assertEqual(self.feed(st, 0.0), [])
         self.assertEqual(self.feed(st, 0.0, count=4), [])
         self.assertEqual(st.armed_list(), [])
+
+    def test_default_decile_callouts_and_hysteresis(self) -> None:
+        st = _default_state()
+        self.assertEqual(st.thresholds, (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
+        self.assertEqual(st.phrase_for(90.0), "Shields are at 90 percent")
+        self.assertEqual(st.phrase_for(10.0), "Shields are at 10 percent")
+        self.assertEqual(st.update_announcements(1.0), [])
+        # One sample is pending; the second confirms the 90% warning.
+        self.assertEqual(st.update_announcements(0.89), [])
+        anns = st.update_announcements(0.89)
+        self.assertEqual([(a.text, a.category) for a in anns],
+                         [("Shields are at 90 percent", esc.ANNOUNCE_SHIELD_WARNING)])
+        # 80% stays armed independently and fires at 79%.
+        self.assertEqual(st.update_announcements(0.79), [])
+        anns = st.update_announcements(0.79)
+        self.assertEqual([(a.text, a.category) for a in anns],
+                         [("Shields are at 80 percent", esc.ANNOUNCE_SHIELD_WARNING)])
+        # 70% was not consumed by the 79% crossing and stays armed.
+        self.assertIn(70.0, st.armed_list())
+        # Hysteresis: 80 re-arms only above 82, confirmed over two polls.
+        self.assertEqual(st.update(0.81), [])
+        self.assertEqual(st.update(0.81), [])
+        self.assertEqual(st.update(0.79), [])
+        self.assertEqual(st.update(0.79), [])
+        self.assertEqual(st.update(0.825), [])
+        self.assertEqual(st.update(0.825), [])
+        self.assertEqual(st.update(0.79), [])
+        self.assertEqual(st.update(0.79), ["Shields are at 80 percent"])
+        # Hysteresis: 90 re-arms only above 92.
+        self.assertEqual(st.update(0.91), [])
+        self.assertEqual(st.update(0.91), [])
+        self.assertEqual(st.update(0.89), [])
+        self.assertEqual(st.update(0.89), [])
+        self.assertEqual(st.update(0.925), [])
+        self.assertEqual(st.update(0.925), [])
+        self.assertEqual(st.update(0.89), [])
+        self.assertEqual(st.update(0.89), ["Shields are at 90 percent"])
+
+    def test_default_decile_burst_announces_lowest_crossed(self) -> None:
+        st = _default_state()
+        self.assertEqual(self.feed(st, 100), [])
+        # 75% crosses 90 and 80 together: only the lowest (80%) speaks,
+        # and 70% remains armed for the next confirmed drop.
+        self.assertEqual(self.feed(st, 75), ["Shields are at 80 percent"])
+        self.assertNotIn(90.0, st.armed_list())
+        self.assertNotIn(80.0, st.armed_list())
+        self.assertIn(70.0, st.armed_list())
+        self.assertEqual(self.feed(st, 69), ["Shields are at 70 percent"])
+        # A burst straight to zero announces only the lowest callout (10%).
+        st2 = _default_state()
+        self.assertEqual(self.feed(st2, 100), [])
+        self.assertEqual(self.feed(st2, 0), ["Shields are at 10 percent"])
+        self.assertEqual(st2.armed_list(), [])
 
     def test_recovery_callouts(self) -> None:
         st = _default_state()
         self.feed(st, 100)
-        self.assertEqual(self.feed(st, 0.0), ["Shields offline. Take evasive maneuvers."])
+        self.assertEqual(self.feed(st, 0.0), ["Shields are at 10 percent"])
         self.assertEqual(st.recovery_armed_list(), [100.0, 75.0, 50.0, 25.0])
         self.assertEqual(self.feed(st, 20.0), [])
         self.assertEqual(self.feed(st, 25.0), ["Shields restored to 25 percent."])
@@ -413,21 +461,21 @@ class WarningRecoveryTests(unittest.TestCase):
         self.assertEqual(self.feed(st, 100.0, count=4), [])
         self.assertEqual(st.recovery_armed_list(), [])
 
-    def test_burst_to_zero_speaks_offline_only(self) -> None:
+    def test_burst_to_zero_speaks_lowest_callout_only(self) -> None:
         st = _default_state()
         self.feed(st, 100)
-        self.assertEqual(self.feed(st, 0.0), ["Shields offline. Take evasive maneuvers."])
+        self.assertEqual(self.feed(st, 0.0), ["Shields are at 10 percent"])
         self.assertEqual(st.armed_list(), [])
         # regen re-arms the downward thresholds along the way (10% re-arms above 12%)
         self.feed(st, 12.5, count=2)
-        self.assertEqual(st.armed_list(), [10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0])
+        self.assertEqual(st.armed_list(), [10.0])
         self.feed(st, 100.0, count=2)
         self.assertEqual(st.armed_list(), list(st.thresholds))
 
     def test_recovery_hysteresis(self) -> None:
         st = _default_state()
         self.feed(st, 100)
-        self.assertEqual(self.feed(st, 70.0), ["Shields 75 percent"])
+        self.assertEqual(self.feed(st, 69.0), ["Shields are at 70 percent"])
         self.assertEqual(self.feed(st, 75.0), ["Shields restored to 75 percent."])
         # bouncing around 75 (inside the 2% band) does not repeat the callout
         self.assertEqual(self.feed(st, 74.5, count=3), [])
@@ -445,7 +493,7 @@ class WarningRecoveryTests(unittest.TestCase):
         st = _default_state()
         self.feed(st, 60.0)  # baseline
         self.assertEqual(st.recovery_armed_list(), [100.0, 75.0])
-        self.assertEqual(st.armed_text(), "50, 25, 10-0")
+        self.assertEqual(st.armed_text(), "50, 40, 30, 20, 10")
         self.assertEqual(st.recovery_armed_text(), "100, 75")
         self.assertEqual(self.feed(st, 75.0), ["Shields restored to 75 percent."])
         self.assertEqual(self.feed(st, 100.0), ["Shields fully restored."])
@@ -453,7 +501,7 @@ class WarningRecoveryTests(unittest.TestCase):
     def test_compact_armed_text(self) -> None:
         st = _default_state()
         self.feed(st, 100.0)
-        self.assertEqual(st.armed_text(), "75, 50, 25, 10-0")
+        self.assertEqual(st.armed_text(), "90, 80, 70, 60, 50, 40, 30, 20, 10")
         self.assertEqual(st.recovery_armed_text(), "(none)")
         self.feed(st, 0.0)
         self.assertEqual(st.armed_text(), "(none)")
@@ -462,13 +510,13 @@ class WarningRecoveryTests(unittest.TestCase):
     def test_custom_phrase_override_and_fallback(self) -> None:
         st = _default_state(phrases={"25": "Critical! {pct} percent"})
         self.assertEqual(st.phrase_for(25.0), "Critical! 25 percent")
-        self.assertEqual(st.phrase_for(50.0), "Shields 50 percent")
-        self.assertEqual(st.phrase_for(33.0), "Shields 33 percent")
+        self.assertEqual(st.phrase_for(50.0), "Shields are at 50 percent")
+        self.assertEqual(st.phrase_for(33.0), "Shields are at 33 percent")
 
     def test_recovery_disabled_when_empty(self) -> None:
         st = _default_state(recovery_thresholds=[])
         self.feed(st, 100.0)
-        self.assertEqual(self.feed(st, 0.0), ["Shields offline. Take evasive maneuvers."])
+        self.assertEqual(self.feed(st, 0.0), ["Shields are at 10 percent"])
         self.assertEqual(self.feed(st, 50.0), [])
         self.assertEqual(self.feed(st, 100.0), [])
         self.assertEqual(st.recovery_thresholds, ())
@@ -481,8 +529,8 @@ class WarningRecoveryTests(unittest.TestCase):
         sample = esc.ShieldSample(entity=1, slot_addr=2, ratio=1.0, hull_ratio=1.0,
                                   shield_max_mj=100.0, hull_max=100.0, timestamp=0.0)
         line = esc.format_status_line(sample, _Tracker(), st)
-        self.assertIn("armed: 75, 50, 25, 10-0", line)
-        self.assertIn("hull armed: 75, 50, 25, 10, 5", line)
+        self.assertIn("armed: 90, 80, 70, 60, 50, 40, 30, 20, 10", line)
+        self.assertIn("hull armed: 90, 80, 70, 60, 50, 40, 30, 20, 10", line)
         self.assertIn("restore armed: (none)", line)
 
 
@@ -496,67 +544,68 @@ class HullAlertTests(unittest.TestCase):
 
     def test_hull_defaults_and_armed_text(self) -> None:
         st = _default_state()
-        self.assertEqual(st.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
-        self.assertEqual(st.hull_phrase_for(75.0), "Hull 75 percent.")
-        self.assertEqual(st.hull_phrase_for(50.0),
-                         "Hull 50 percent. Retreat recommended.")
-        self.assertEqual(st.hull_phrase_for(5.0), "Hull 5 percent.")
+        self.assertEqual(st.hull_thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
+        self.assertEqual(st.hull_phrase_for(90.0), "Hull is at 90 percent")
+        self.assertEqual(st.hull_phrase_for(50.0), "Hull is at 50 percent")
+        self.assertEqual(st.hull_phrase_for(10.0), "Hull is at 10 percent")
+        self.assertEqual(esc.DEFAULT_HULL_PHRASES, {})
         st.baseline(1.0, hull_ratio=1.0)
         self.assertTrue(st.hull_baselined)
-        self.assertEqual(st.hull_armed_text(), "75, 50, 25, 10, 5")
+        self.assertEqual(st.hull_armed_text(), "90, 80, 70, 60, 50, 40, 30, 20, 10")
 
     def test_hull_downward_cascade(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
-        self.assertEqual(self.feed_hull(st, 90, 80, 76), [])
-        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
-        self.assertEqual(self.feed_hull(st, 49),
-                         ["Hull 50 percent. Retreat recommended."])
-        self.assertEqual(self.feed_hull(st, 24), ["Hull 25 percent."])
-        self.assertEqual(self.feed_hull(st, 9.5), ["Hull 10 percent."])
-        self.assertEqual(self.feed_hull(st, 4.5), ["Hull 5 percent."])
+        self.assertEqual(self.feed_hull(st, 89), ["Hull is at 90 percent"])
+        self.assertEqual(self.feed_hull(st, 79), ["Hull is at 80 percent"])
+        self.assertEqual(self.feed_hull(st, 69), ["Hull is at 70 percent"])
+        self.assertEqual(self.feed_hull(st, 59), ["Hull is at 60 percent"])
+        self.assertEqual(self.feed_hull(st, 49), ["Hull is at 50 percent"])
+        self.assertEqual(self.feed_hull(st, 39), ["Hull is at 40 percent"])
+        self.assertEqual(self.feed_hull(st, 29), ["Hull is at 30 percent"])
+        self.assertEqual(self.feed_hull(st, 19), ["Hull is at 20 percent"])
+        self.assertEqual(self.feed_hull(st, 9), ["Hull is at 10 percent"])
         self.assertEqual(self.feed_hull(st, 4.5, 4.5, 4.5), [])
         self.assertEqual(st.hull_armed_list(), [])
 
     def test_hull_burst_crosses_several_announces_lowest(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
-        self.assertEqual(self.feed_hull(st, 49),
-                         ["Hull 50 percent. Retreat recommended."])
-        # 75 and 50 were consumed by the same burst; 25/10/5 remain armed.
-        self.assertEqual(st.hull_armed_list(), [25.0, 10.0, 5.0])
-        self.assertEqual(self.feed_hull(st, 4), ["Hull 5 percent."])
+        self.assertEqual(self.feed_hull(st, 49), ["Hull is at 50 percent"])
+        # 90..50 were consumed by the same burst; 40..10 remain armed.
+        self.assertEqual(st.hull_armed_list(), [40.0, 30.0, 20.0, 10.0])
+        self.assertEqual(self.feed_hull(st, 4), ["Hull is at 10 percent"])
         self.assertEqual(st.hull_armed_list(), [])
 
     def test_hull_single_sample_flicker_ignored(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
-        self.assertEqual(self.feed_hull(st, 74, count=1), [])
-        self.assertEqual(self.feed_hull(st, 80, count=1), [])  # back up; pending reset
-        self.assertEqual(self.feed_hull(st, 74, count=1), [])
-        self.assertEqual(self.feed_hull(st, 74, count=1), ["Hull 75 percent."])
+        self.assertEqual(self.feed_hull(st, 89, count=1), [])
+        self.assertEqual(self.feed_hull(st, 95, count=1), [])  # back up; pending reset
+        self.assertEqual(self.feed_hull(st, 89, count=1), [])
+        self.assertEqual(self.feed_hull(st, 89, count=1), ["Hull is at 90 percent"])
 
     def test_hull_hysteresis_and_repair_rearm(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
-        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
-        # Bouncing around 75 inside the 2-point band does not repeat the callout.
-        self.assertEqual(self.feed_hull(st, 76, 75, 76, 74), [])
-        # Exactly 77.0 is not above 75 + 2; only a repair past the band re-arms.
-        self.assertEqual(self.feed_hull(st, 77), [])
-        self.assertEqual(self.feed_hull(st, 74), [])
-        self.assertEqual(self.feed_hull(st, 77.5), [])
-        self.assertIn(75.0, st.hull_armed_list())
-        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
+        self.assertEqual(self.feed_hull(st, 89), ["Hull is at 90 percent"])
+        # Bouncing around 90 inside the 2-point band does not repeat the callout.
+        self.assertEqual(self.feed_hull(st, 91, 90, 91, 89), [])
+        # Exactly 92.0 is not above 90 + 2; only a repair past the band re-arms.
+        self.assertEqual(self.feed_hull(st, 92), [])
+        self.assertEqual(self.feed_hull(st, 89), [])
+        self.assertEqual(self.feed_hull(st, 92.5), [])
+        self.assertIn(90.0, st.hull_armed_list())
+        self.assertEqual(self.feed_hull(st, 89), ["Hull is at 90 percent"])
 
     def test_hull_baseline_mid_fight_is_silent(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=0.6)
-        self.assertEqual(st.hull_armed_list(), [50.0, 25.0, 10.0, 5.0])
-        self.assertEqual(st.hull_armed_text(), "50, 25, 10, 5")
+        self.assertEqual(st.hull_armed_list(), [50.0, 40.0, 30.0, 20.0, 10.0])
+        self.assertEqual(st.hull_armed_text(), "50, 40, 30, 20, 10")
         self.assertEqual(self.feed_hull(st, 60, 70, 76), [])
-        self.assertEqual(self.feed_hull(st, 49),
-                         ["Hull 50 percent. Retreat recommended."])
+        self.assertEqual(self.feed_hull(st, 49), ["Hull is at 50 percent"])
 
     def test_hull_missing_ratio_baselines_on_first_valid_value(self) -> None:
         st = _default_state()
@@ -566,10 +615,9 @@ class HullAlertTests(unittest.TestCase):
         self.assertFalse(st.hull_baselined)
         self.assertEqual(st.update_hull(0.6), [])  # silent hull baseline
         self.assertTrue(st.hull_baselined)
-        self.assertEqual(st.hull_armed_list(), [50.0, 25.0, 10.0, 5.0])
+        self.assertEqual(st.hull_armed_list(), [50.0, 40.0, 30.0, 20.0, 10.0])
         self.assertEqual(st.update_hull(None), [])
-        self.assertEqual(self.feed_hull(st, 49),
-                         ["Hull 50 percent. Retreat recommended."])
+        self.assertEqual(self.feed_hull(st, 49), ["Hull is at 50 percent"])
         # reset() clears the hull baseline too (game exit / relock)
         st.reset()
         self.assertFalse(st.hull_baselined)
@@ -578,14 +626,15 @@ class HullAlertTests(unittest.TestCase):
     def test_hull_and_shields_are_independent(self) -> None:
         st = _default_state()
         st.baseline(1.0, hull_ratio=1.0)
-        self.assertEqual(self.feed_hull(st, 74), ["Hull 75 percent."])
+        self.assertEqual(self.feed_hull(st, 89), ["Hull is at 90 percent"])
         self.assertEqual(st.armed_list(), list(st.thresholds))  # shields untouched
         self.assertTrue(st.baselined)
         out: list[str] = []
         for _ in range(2):
             out.extend(st.update(0.74))
-        self.assertEqual(out, ["Shields 75 percent"])
-        self.assertEqual(st.hull_armed_list(), [50.0, 25.0, 10.0, 5.0])  # hull untouched
+        self.assertEqual(out, ["Shields are at 80 percent"])
+        self.assertEqual(st.hull_armed_list(),
+                         [80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0])  # hull untouched
 
     def test_hull_custom_phrases_and_disable(self) -> None:
         st = _default_state(hull_thresholds=[60, 25], hull_phrase="Hull integrity {pct} percent",
@@ -604,14 +653,14 @@ class HullAlertTests(unittest.TestCase):
         st2 = _default_state(hull_thresholds=[95, 50, 25])
         st2.baseline(1.0, hull_ratio=1.0)
         self.assertEqual(self.feed_hull(st2, 40),
-                         ["Hull 50 percent. Retreat recommended."])
+                         ["Hull is at 50 percent"])
 
     def test_hull_phrase_threshold_helper(self) -> None:
         st = _default_state()
         self.assertEqual(esc._hull_phrase_threshold(
-            st, "Hull 50 percent. Retreat recommended."), 50.0)
-        self.assertEqual(esc._hull_phrase_threshold(st, "Hull 75 percent."), 75.0)
-        self.assertIsNone(esc._hull_phrase_threshold(st, "Shields 75 percent"))
+            st, "Hull is at 50 percent"), 50.0)
+        self.assertEqual(esc._hull_phrase_threshold(st, "Hull is at 90 percent"), 90.0)
+        self.assertIsNone(esc._hull_phrase_threshold(st, "Shields are at 90 percent"))
         self.assertIsNone(esc._hull_phrase_threshold(st, "nope"))
 
 
@@ -871,18 +920,19 @@ class ConfigAndCliTests(unittest.TestCase):
     def test_validate_defaults(self) -> None:
         raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
         cfg = esc.validate_config(raw)
-        self.assertEqual(cfg.thresholds, (75.0, 50.0, 25.0, 10.0, 9.0, 8.0,
-                                          7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0))
+        self.assertEqual(cfg.thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
         self.assertEqual(cfg.recovery_thresholds, (100.0, 75.0, 50.0, 25.0))
-        self.assertEqual(cfg.phrases[25.0], "Warning, shields have dropped to 25 percent.")
-        self.assertEqual(cfg.phrases[10.0], "Warning, shields have dropped to 10 percent.")
-        self.assertEqual(cfg.phrases[5.0], "Warning, shields have dropped to 5 percent.")
-        self.assertEqual(cfg.phrases[0.0], "Shields offline. Take evasive maneuvers.")
+        self.assertEqual(cfg.phrases[90.0], "Shields are at 90 percent")
+        self.assertEqual(cfg.phrases[80.0], "Shields are at 80 percent")
+        self.assertEqual(cfg.phrases[50.0], "Shields are at 50 percent")
+        self.assertEqual(cfg.phrases[10.0], "Shields are at 10 percent")
+        self.assertEqual(cfg.phrase, "Shields are at {pct} percent")
         self.assertEqual(cfg.recovery_phrases[100.0], "Shields fully restored.")
-        self.assertEqual(cfg.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
-        self.assertEqual(cfg.hull_phrase, "Hull {pct} percent.")
-        self.assertEqual(cfg.hull_phrases[50.0],
-                         "Hull 50 percent. Retreat recommended.")
+        self.assertEqual(cfg.hull_thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
+        self.assertEqual(cfg.hull_phrase, "Hull is at {pct} percent")
+        self.assertEqual(cfg.hull_phrases, {})
         self.assertEqual(cfg.confirm_samples, 2)
         self.assertTrue(cfg.tts_enabled)
         self.assertTrue(cfg.tts_drop_stale)
@@ -919,7 +969,8 @@ class ConfigAndCliTests(unittest.TestCase):
             del raw[key]
         merged = esc._deep_merge(json.loads(json.dumps(esc.DEFAULT_CONFIG)), raw)
         cfg = esc.validate_config(merged)
-        self.assertEqual(cfg.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertEqual(cfg.hull_thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
         self.assertEqual(esc.make_state(cfg).hull_armed_text(), "(none)")
 
     def test_invalid_configs_rejected(self) -> None:
@@ -993,21 +1044,23 @@ class ConfigAndCliTests(unittest.TestCase):
 
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = esc.main(["--simulate", "100,74*2,49*2,24*2", *common])
+                rc = esc.main(["--simulate",
+                               "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2", *common])
             self.assertEqual(rc, 0)
             out = buf.getvalue()
-            self.assertIn('SPEAK: "Shields 75 percent"', out)
-            self.assertIn('SPEAK: "Shields 50 percent"', out)
-            self.assertIn('SPEAK: "Warning, shields have dropped to 25 percent."', out)
+            for pct in (90, 80, 70, 60, 50, 40, 30, 20, 10):
+                self.assertIn(f'SPEAK: "Shields are at {pct} percent"', out)
+            self.assertNotIn("Warning", out)
+            self.assertNotIn("offline", out)
 
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = esc.main(["--simulate", "100,74*2,9.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2", *common])
+                rc = esc.main(["--simulate", "100,49*2,19*2,9*2,25*2,50*2,75*2,100*2", *common])
             self.assertEqual(rc, 0)
             out = buf.getvalue()
-            self.assertIn('SPEAK: "Warning, shields have dropped to 10 percent."', out)
-            self.assertIn('SPEAK: "Warning, shields have dropped to 5 percent."', out)
-            self.assertIn('SPEAK: "Shields offline. Take evasive maneuvers."', out)
+            self.assertIn('SPEAK: "Shields are at 50 percent"', out)
+            self.assertIn('SPEAK: "Shields are at 20 percent"', out)
+            self.assertIn('SPEAK: "Shields are at 10 percent"', out)
             self.assertIn('SPEAK: "Shields restored to 25 percent."', out)
             self.assertIn('SPEAK: "Shields restored to 50 percent."', out)
             self.assertIn('SPEAK: "Shields restored to 75 percent."', out)
@@ -1023,26 +1076,24 @@ class ConfigAndCliTests(unittest.TestCase):
 
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = esc.main(["--simulate-hull", "100,74*2,49*2,24*2,9*2,4*2", *common])
+                rc = esc.main(["--simulate-hull",
+                               "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2", *common])
             self.assertEqual(rc, 0)
             out = buf.getvalue()
             self.assertIn("hull simulation", out)
-            self.assertIn("baseline (armed: 75, 50, 25, 10, 5)", out)
-            self.assertIn('SPEAK: "Hull 75 percent."', out)
-            self.assertIn('SPEAK: "Hull 50 percent. Retreat recommended."', out)
-            self.assertIn('SPEAK: "Hull 25 percent."', out)
-            self.assertIn('SPEAK: "Hull 10 percent."', out)
-            self.assertIn('SPEAK: "Hull 5 percent."', out)
+            self.assertIn("baseline (armed: 90, 80, 70, 60, 50, 40, 30, 20, 10)", out)
+            for pct in (90, 80, 70, 60, 50, 40, 30, 20, 10):
+                self.assertIn(f'SPEAK: "Hull is at {pct} percent"', out)
             self.assertNotIn("Shields", out)
 
             # hull burst: only the lowest crossed hull threshold is announced
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = esc.main(["--simulate-hull", "100,40*2", *common])
+                rc = esc.main(["--simulate-hull", "100,49*2", *common])
             self.assertEqual(rc, 0)
             out = buf.getvalue()
-            self.assertIn('SPEAK: "Hull 50 percent. Retreat recommended."', out)
-            self.assertNotIn("Hull 75 percent.", out)
+            self.assertIn('SPEAK: "Hull is at 50 percent"', out)
+            self.assertNotIn("Hull is at 60 percent", out)
 
             # hull alerts disabled in config: silent, baseline still works
             raw = json.loads(json.dumps(esc.DEFAULT_CONFIG))
@@ -1170,7 +1221,9 @@ class ConfigAndCliTests(unittest.TestCase):
             esc.save_voice_to_config(fresh, "af_heart", "kokoro")
             data = json.loads(fresh.read_text(encoding="utf-8"))
             self.assertEqual((data["tts"]["engine"], data["tts"]["voice"]), ("kokoro", "af_heart"))
-            self.assertIn("0", data["phrases"])
+            self.assertIn("90", data["phrases"])
+            self.assertIn("10", data["phrases"])
+            self.assertEqual(data["phrases"]["90"], "Shields are at 90 percent")
             cfg = esc.validate_config(data)
             self.assertEqual(cfg.tts_voice, "af_heart")
             self.assertEqual(cfg.tts_rate, 0)
@@ -1467,10 +1520,10 @@ class VoicePickerTests(unittest.TestCase):
                         if g["engine"] == "kokoro" and g["label"] == "Spanish female")
         rc, out, log, cfg_path, _td = self._run([str(es_index), "1", ""])
         self.assertEqual(rc, 0, out)
-        self.assertIn("Escudos al 75 por ciento", out)
+        self.assertIn("Escudos al 90 por ciento", out)
         first = groups[es_index - 1]["voices"][0]
         self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["tts"]["voice"], first)
-        self.assertTrue(any(v.startswith(f"speak:{first}:Escudos al 7") for e, v in log if e == "kokoro"))
+        self.assertTrue(any(v.startswith(f"speak:{first}:Escudos al 9") for e, v in log if e == "kokoro"))
 
     def test_scripted_picker_accepts_nickname_and_preview_saves_current(self) -> None:
         original = json.dumps({"tts": {"voice": "af_bella", "engine": "kokoro"}})
@@ -1829,8 +1882,8 @@ class HudTests(unittest.TestCase):
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
         state = esc.make_state(cfg)
         self.assertEqual(esc._phrase_threshold(
-            state, "Warning, shields have dropped to 25 percent.", False), 25.0)
-        self.assertEqual(esc._phrase_threshold(state, "Shields 75 percent", False), 75.0)
+            state, "Shields are at 90 percent", False), 90.0)
+        self.assertEqual(esc._phrase_threshold(state, "Shields are at 10 percent", False), 10.0)
         self.assertEqual(esc._phrase_threshold(state, "Shields restored to 50 percent.", True), 50.0)
         self.assertEqual(esc._phrase_threshold(state, "Shields fully restored.", True), 100.0)
         self.assertIsNone(esc._phrase_threshold(state, "nope", False))
@@ -1943,13 +1996,14 @@ class HudTests(unittest.TestCase):
         state.baseline(1.0, hull_ratio=1.0)
         hud = esc.HudOverlay(cfg)
         snap = hud._snapshot()
-        self.assertEqual(snap.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertEqual(snap.hull_thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
         self.assertIsNone(snap.hull_hot)
         sample = esc.ShieldSample(ratio=1.0, hull_ratio=0.49, shield_max_mj=7195.0,
                                   hull_max=1000.0, entity=1, slot_addr=2, timestamp=time.time())
         hud.update(sample, state, None)
         self.assertIsNone(hud._snapshot().hull_hot)
-        hud.toast("Hull 50 percent. Retreat recommended.", "hull",
+        hud.toast("Hull is at 50 percent", "hull",
                   hull_threshold=50.0)
         snap = hud._snapshot()
         self.assertEqual(snap.hull_hot, 50.0)
@@ -1960,12 +2014,13 @@ class HudTests(unittest.TestCase):
             sample = esc.replace(sample, hull_ratio=hull_ratio)
             hud.update(sample, state, None)
             self.assertEqual(hud._snapshot().hull_hot, want)
-        hud.toast("Hull 25 percent.", "hull", hull_threshold=25.0)
-        self.assertEqual(hud._snapshot().hull_hot, 25.0)
+        hud.toast("Hull is at 20 percent", "hull", hull_threshold=20.0)
+        self.assertEqual(hud._snapshot().hull_hot, 20.0)
         hud.set_searching()
         snap = hud._snapshot()
         self.assertIsNone(snap.hull_hot)
-        self.assertEqual(snap.hull_thresholds, (75.0, 50.0, 25.0, 10.0, 5.0))
+        self.assertEqual(snap.hull_thresholds,
+                         (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
 
     def test_hud_overlay_state_transitions(self) -> None:
         cfg = esc.validate_config(json.loads(json.dumps(esc.DEFAULT_CONFIG)))
@@ -1979,10 +2034,10 @@ class HudTests(unittest.TestCase):
         self.assertEqual(snap.mode, "live")
         self.assertTrue(snap.warning)
         self.assertFalse(snap.offline)
-        self.assertEqual(snap.ticks, (75.0, 50.0, 25.0, 10.0))
-        hud.toast("Warning, shields have dropped to 25 percent.", "warning", 25.0)
+        self.assertEqual(snap.ticks, (90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0))
+        hud.toast("Shields are at 20 percent", "warning", 20.0)
         snap = hud._snapshot()
-        self.assertEqual(snap.hot_threshold, 25.0)
+        self.assertEqual(snap.hot_threshold, 20.0)
         self.assertGreater(snap.toast_until, time.monotonic())
         zero = esc.ShieldSample(ratio=0.0, hull_ratio=0.86, shield_max_mj=7195.0,
                                 hull_max=1000.0, entity=1, slot_addr=2, timestamp=time.time())

@@ -15,12 +15,12 @@ echo === 1/3 unit tests (offline memory layout + logic + v1.5.5 + follow-up + ed
 "%PY%" -m unittest test_ed_shield_callout.py test_stability_1_5_5.py test_callout_followup.py test_callout_edge_cases.py
 if errorlevel 1 goto :fail
 echo.
-echo === 2/3 state machine dry runs: shields, then hull (expected shield: 75, 50, dropped-to-25, dropped-to-10, 9, dropped-to-5, offline, restored 25/50/75, fully restored; expected hull: 75, 50 retreat, 25, 10, 5) ===
+echo === 2/3 state machine dry runs: shields, then hull (expected shield: 90, 80, 70, 60, 50, 40, 30, 20, 10, restored 25/50/75, fully restored; expected hull: 90, 80, 70, 60, 50, 40, 30, 20, 10) ===
 rem Use the built-in default config so the run is identical whatever config.json contains.
 "%PY%" -c "import json, ed_shield_callout as e; open(r'%TEMP%\ed_shield_callout_default_config.json', 'w', encoding='utf-8').write(json.dumps(e.DEFAULT_CONFIG))"
-"%PY%" ed_shield_callout.py --config "%TEMP%\ed_shield_callout_default_config.json" --simulate "100,74*2,49*2,24*2,9.5*2,8.5*2,4.5*2,0*2,25*2,50*2,75*2,100*2" --no-tts
+"%PY%" ed_shield_callout.py --config "%TEMP%\ed_shield_callout_default_config.json" --simulate "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2,0*2,25*2,50*2,75*2,100*2" --no-tts
 if errorlevel 1 goto :fail
-"%PY%" ed_shield_callout.py --config "%TEMP%\ed_shield_callout_default_config.json" --simulate-hull "100,74*2,49*2,24*2,9*2,4*2" --no-tts
+"%PY%" ed_shield_callout.py --config "%TEMP%\ed_shield_callout_default_config.json" --simulate-hull "100,89*2,79*2,69*2,59*2,49*2,39*2,29*2,19*2,9*2" --no-tts
 if errorlevel 1 goto :fail
 echo.
 echo === 3/3 speech test (Kokoro open-source voice af_bella, you should hear it) ===
