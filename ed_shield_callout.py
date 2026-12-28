@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -54,13 +55,14 @@ import tempfile
 import threading
 import time
 import zipfile
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 APP_NAME = "ED Shield Callout"
-APP_VERSION = "1.5.6"
+APP_VERSION = "1.5.7"
 APP_COPYRIGHT = "Copyright (C) 2026 Porkenbeans"
 APP_LICENSE = "GPL-3.0-or-later"
 APP_URL = "https://github.com/Porkenbeans/ed-shield-callout"
@@ -290,6 +292,35 @@ class _PendingSpeech:
     category: str
     priority: int
     seq: int
+
+
+@dataclass
+class _SpeechTurn:
+    category: str
+    started: bool = False
+    cancelled: bool = False
+
+
+def _begin_speech(cv: threading.Condition, abort: threading.Event, turn: _SpeechTurn | None) -> bool:
+    """Commit to playback at the boundary between preparation and audio output."""
+    with cv:
+        if abort.is_set() or (turn is not None and turn.cancelled):
+            return False
+        if turn is not None:
+            turn.started = True
+        return True
+
+
+def _discard_combat(pending: list[_PendingSpeech], turn: _SpeechTurn | None) -> int:
+    """Remove combat speech, including a line still preparing (caller holds the queue lock)."""
+    keep = [item for item in pending if item.category == ANNOUNCE_MANUAL]
+    dropped = len(pending) - len(keep)
+    pending[:] = keep
+    if turn is not None and turn.category != ANNOUNCE_MANUAL:
+        dropped += int(not turn.started and not turn.cancelled)
+        # A line already playing may finish, but don't let it retry after a swap.
+        turn.cancelled = True
+    return dropped
 
 
 MAX_PENDING_SPEECH = 24
@@ -789,23 +820,31 @@ class ShieldMemoryReader:
         return fallback_hint
 
     # -- candidate resolution ------------------------------------------------
-    def _resolve_fuel(self, hint: tuple[float, float] | None) -> tuple[tuple[int, FuelCandidate] | None, str]:
+    def _resolve_fuel(
+        self, hint: tuple[float, float] | None,
+    ) -> tuple[tuple[int, FuelCandidate] | None, str, bool]:
+        """Resolve fuel identity; the last result allows fallback only if data is unavailable."""
         spec = self.profile.fuel
         anchor = self.reader.module_base + spec.pool_rva + spec.slab_offset
         slab = self._slab_base(spec)
         if slab is None:
-            return None, f"FuelManager pool pointer at 0x{anchor:X} is not a valid heap pointer"
+            return None, f"FuelManager pool pointer at 0x{anchor:X} is not a valid heap pointer", True
         buf = self._read_slab(slab)
         if buf is None:
-            return None, f"FuelManager slab at 0x{slab:X} is unreadable"
+            return None, f"FuelManager slab at 0x{slab:X} is unreadable", True
         cands = scan_fuel_candidates(self.reader, self.profile, slab, buf, hint)
         if not cands:
-            return None, f"no valid FuelManager slot in slab 0x{slab:X} ({len(buf)} bytes scanned)"
-        cands.sort(key=lambda c: c.score, reverse=True)
-        best = cands[0]
-        if best.score == 0 and len(cands) > 1:
-            return None, f"{len(cands)} FuelManager candidates and no fuel hint to identify the player ship"
-        return (slab, best), ""
+            return None, (f"no valid FuelManager slot in slab 0x{slab:X} "
+                          f"({len(buf)} bytes scanned)"), True
+        eligible = [c for c in cands if fuel_matches_player(c.view, hint)]
+        if not eligible:
+            return None, "no FuelManager candidate matches the current player fuel", False
+        best = max(eligible, key=lambda c: c.score)
+        tied = {c.entity for c in eligible if c.score == best.score}
+        if len(tied) > 1:
+            return None, (f"{len(tied)} FuelManager candidates tie for the player ship "
+                          f"(score {best.score})"), False
+        return (slab, best), "", False
 
     def _scan_defence_slab(self) -> tuple[int, bytes] | None:
         spec = self.profile.defence
@@ -840,7 +879,7 @@ class ShieldMemoryReader:
         self.cached_fuel = None
         self._refresh_live_status()
         hint = self._current_hint(fallback_hint)
-        fuel_res, fuel_problem = self._resolve_fuel(hint)
+        fuel_res, fuel_problem, allow_fallback = self._resolve_fuel(hint)
         if fuel_res is not None:
             fuel_slab, fuel_cand = fuel_res
             self._fuel_slot = (fuel_slab, fuel_cand.offset)
@@ -850,6 +889,9 @@ class ShieldMemoryReader:
                 self._set_locked(cand, via_fallback=False)
             else:
                 self._note_problem(def_problem)
+            return
+        if not allow_fallback:
+            self._note_problem(fuel_problem)
             return
         found = self._scan_defence_slab()
         if found is None:
@@ -878,7 +920,8 @@ class ShieldMemoryReader:
         self._lock_problem_logged = ""
         self._lock_problem_at = 0.0
         self._last_fuel_check = time.monotonic()
-        msg = (f"Locked onto player ship: entity=0x{cand.entity:X}, "
+        target = "provisional ship" if via_fallback else "player ship"
+        msg = (f"Locked onto {target}: entity=0x{cand.entity:X}, "
                f"DefenceSystem slot=0x{cand.slot:X}, shields={cand.view.shield_ratio * 100:.1f}%")
         if via_fallback:
             msg += " (sole DefenceSystem candidate; no FuelManager match)"
@@ -938,11 +981,29 @@ class ShieldMemoryReader:
             timestamp=time.time(),
         )
 
-    def _maybe_validate_fuel(self, fallback_hint: tuple[float, float] | None, now: float) -> None:
+    def _maybe_validate_fuel(self, fallback_hint: tuple[float, float] | None) -> None:
         self._refresh_live_status()
-        if self._fuel_slot is None:
-            return
         hint = self._current_hint(fallback_hint)
+        if self._fuel_slot is None:
+            # A sole DefenceSystem slot is a provisional lock. As soon as the
+            # fuel identity is available, either promote it or stop reporting it.
+            fuel_res, problem, allow_fallback = self._resolve_fuel(hint)
+            if fuel_res is not None:
+                slab, cand = fuel_res
+                if cand.entity != self.entity:
+                    self._invalidate("provisional DefenceSystem lock differs from player fuel match")
+                else:
+                    self._fuel_slot = (slab, cand.offset)
+                    self.cached_fuel = cand.view
+            elif not allow_fallback:
+                self._invalidate(problem)
+            else:
+                found = self._scan_defence_slab()
+                cands = scan_defence_candidates(self.reader, self.profile, *found) if found else []
+                if (len(cands) != 1 or cands[0].entity != self.entity
+                        or (cands[0].slab, cands[0].offset) != self._def_slot):
+                    self._invalidate("provisional DefenceSystem candidate is no longer unique")
+            return
         slab, off = self._fuel_slot
         try:
             raw = self.reader.read(slab + off, FUEL_SLOT_SIZE)
@@ -975,7 +1036,7 @@ class ShieldMemoryReader:
         if sample is not None:
             if now - self._last_fuel_check >= self.fuel_check_interval_s:
                 self._last_fuel_check = now
-                self._maybe_validate_fuel(fallback_hint, now)
+                self._maybe_validate_fuel(fallback_hint)
                 if self._def_slot is None:
                     return None
             return sample
@@ -1132,16 +1193,16 @@ class ThresholdState:
         self.baselined = False
 
     def clear_pending(self) -> None:
-        """Drop in-progress confirmations without changing armed/baseline state.
-
-        Used when telemetry goes stale so samples from before a long gap cannot
-        combine with samples after it to confirm a warning."""
+        """Drop in-progress confirmations without changing armed/baseline state."""
         self.pending = {t: 0 for t in self.thresholds}
         self.rearm_pending = {t: 0 for t in self.thresholds}
         self.rec_pending = {r: 0 for r in self.recovery_thresholds}
         self.rec_rearm_pending = {r: 0 for r in self.recovery_thresholds}
         self.pending_down = 0
         self.rearm_down_pending = 0
+        self._clear_hull_pending()
+
+    def _clear_hull_pending(self) -> None:
         self.hull_pending = {t: 0 for t in self.hull_thresholds}
         self.hull_rearm_pending = {t: 0 for t in self.hull_thresholds}
 
@@ -1352,13 +1413,16 @@ class ThresholdState:
     def update_hull(self, ratio: float | None) -> list[str]:
         """Feed one hull ratio (0..1). Returns hull warning phrases to speak.
 
-        ``None`` (hull unreadable on this poll) is ignored. The first valid
-        hull value seen while un-baselined only sets the baseline silently."""
+        ``None`` (hull unreadable on this poll) breaks pending confirmations.
+        The first valid hull value seen while un-baselined sets the baseline silently."""
         return [a.text for a in self.update_hull_announcements(ratio)]
 
     def update_hull_announcements(self, ratio: float | None) -> list[Announcement]:
         """Like :meth:`update_hull`, but each phrase carries its structured category."""
-        if not self.hull_thresholds or ratio is None:
+        if not self.hull_thresholds:
+            return []
+        if ratio is None:
+            self._clear_hull_pending()
             return []
         if not self.hull_baselined:
             self.baseline_hull(ratio)
@@ -1563,7 +1627,7 @@ class SapiTts:
         self._cv = threading.Condition()
         self._pending: list[_PendingSpeech] = []
         self._announce_seq = 0
-        self._busy = False
+        self._active_speech: _SpeechTurn | None = None
         self._worker: threading.Thread | None = None
         self._closed = False
         self._closing = threading.Event()
@@ -1660,7 +1724,7 @@ class SapiTts:
                     pass
 
     # -- synchronous speech ---------------------------------------------------
-    def _speak_sync(self, text: str) -> bool:
+    def _speak_sync(self, text: str, *, turn: _SpeechTurn | None = None) -> bool:
         clean = " ".join(str(text).split())
         if not clean:
             return True
@@ -1672,6 +1736,8 @@ class SapiTts:
             proc = self._proc
             assert proc is not None and proc.stdin is not None
             self._done.clear()
+            if not _begin_speech(self._cv, self._io_abort, turn):
+                return False
             try:
                 proc.stdin.write(clean + "\n")
                 proc.stdin.flush()
@@ -1689,7 +1755,7 @@ class SapiTts:
                     return False
             return not self._io_abort.is_set()
 
-    def _speak_oneshot(self, text: str) -> bool:
+    def _speak_oneshot(self, text: str, *, turn: _SpeechTurn | None = None) -> bool:
         clean = " ".join(str(text).split())
         if not clean:
             return True
@@ -1701,6 +1767,8 @@ class SapiTts:
             f"$s.Rate = {self.rate}; $s.Volume = {self.volume}; "
             f"$s.Speak({_ps_quote(clean)})"
         )
+        if not _begin_speech(self._cv, self._io_abort, turn):
+            return False
         try:
             cp = subprocess.run(
                 [_powershell_exe(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -1740,18 +1808,19 @@ class SapiTts:
                         return
                     continue
                 item = self._pending.pop(0)
-                self._busy = True
+                self._active_speech = turn = _SpeechTurn(item.category)
             try:
-                if not self._speak_sync(item.text):
-                    if self._closed or self._closing.is_set() or self._io_abort.is_set():
-                        continue
+                if not self._speak_sync(item.text, turn=turn):
+                    with self._cv:
+                        if turn.cancelled or self._closing.is_set():
+                            continue
                     if not self._fallback_warned:
                         self._fallback_warned = True
                         self._log("TTS worker unavailable; falling back to one-shot speech")
-                    self._speak_oneshot(item.text)
+                    self._speak_oneshot(item.text, turn=turn)
             finally:
                 with self._cv:
-                    self._busy = False
+                    self._active_speech = None
                     self._cv.notify_all()
 
     def speak(self, text: str, category: str = ANNOUNCE_MANUAL) -> None:
@@ -1776,7 +1845,7 @@ class SapiTts:
     def wait_drained(self, timeout: float = 15.0) -> bool:
         end = time.monotonic() + timeout
         with self._cv:
-            while self._pending or self._busy:
+            while self._pending or self._active_speech is not None:
                 remaining = end - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -1785,13 +1854,12 @@ class SapiTts:
 
     def has_pending_speech(self) -> bool:
         with self._cv:
-            return bool(self._pending) or self._busy
+            return bool(self._pending) or self._active_speech is not None
 
     def discard_pending_combat(self) -> int:
         with self._cv:
-            keep = [p for p in self._pending if p.category == ANNOUNCE_MANUAL]
-            dropped = len(self._pending) - len(keep)
-            self._pending[:] = keep
+            dropped = _discard_combat(self._pending, self._active_speech)
+            self._cv.notify_all()
             return dropped
 
     def close(self, drain: bool = True, timeout: float = 15.0) -> None:
@@ -2050,9 +2118,10 @@ class PiperTts:
         self._pending: list[_PendingSpeech] = []
         self._announce_seq = 0
         self._prerender: list[str] = []
-        self._busy = False
-        self._busy_is_speak = False
+        self._active_speech: _SpeechTurn | None = None
+        self._prerender_active: str | None = None
         self._worker: threading.Thread | None = None
+        self._prerender_worker: threading.Thread | None = None
         self._closed = False
         self._closing = threading.Event()
         self._io_abort = threading.Event()
@@ -2225,7 +2294,7 @@ class PiperTts:
 
     # -- synthesis + playback -------------------------------------------------
     def _next_wav_path(self) -> Path:
-        with self._io_lock:
+        with self._cv:
             self._tmp_seq += 1
             seq = self._tmp_seq
         # Unique per engine (and process) so two engines rendering in the same
@@ -2255,16 +2324,17 @@ class PiperTts:
                 return False
             timeout = 25.0 + 0.15 * len(text)
             deadline = time.monotonic() + timeout
-            cancelled = False
             # Wait in short slices so a forced close() can cancel a stalled
             # synthesis without holding _io_lock until the full timeout.
             while not self._done.wait(timeout=0.05):
                 if self._io_abort.is_set():
-                    cancelled = True
                     break
                 if time.monotonic() >= deadline:
                     break
-            if cancelled or self._io_abort.is_set():
+            if self._io_abort.is_set():
+                # Stop the producer before the caller deletes its WAV/part
+                # files, so a late reply cannot recreate them after cleanup.
+                self._kill_locked()
                 return False
             if not self._done.is_set():
                 self._log(f"{self._label} TTS worker timed out mid-sentence; restarting it")
@@ -2287,16 +2357,19 @@ class PiperTts:
                 self._play_warned = True
                 self._log("winsound is unavailable; synthesized speech cannot be played on this platform")
             return False
+        try:
+            winsound.PlaySound(str(wav_path),
+                               winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+            return True
+        except RuntimeError as exc:
+            if not self._play_warned:
+                self._play_warned = True
+                self._log(f"could not play synthesized speech: {exc}")
+            return False
+
+    def _play_if_current(self, path: Path, turn: _SpeechTurn | None) -> bool:
         with self._play_lock:
-            try:
-                winsound.PlaySound(str(wav_path),
-                                   winsound.SND_FILENAME | winsound.SND_NODEFAULT)
-                return True
-            except RuntimeError as exc:
-                if not self._play_warned:
-                    self._play_warned = True
-                    self._log(f"could not play synthesized speech: {exc}")
-                return False
+            return _begin_speech(self._cv, self._io_abort, turn) and self._play(path)
 
     # -- synthesis cache (static callouts are rendered once and replayed) -----
     def _rate_identity(self) -> str:
@@ -2376,25 +2449,19 @@ class PiperTts:
             except OSError:
                 pass
 
-    def _speak_sync(self, text: str) -> bool:
+    def _speak_sync(self, text: str, *, turn: _SpeechTurn | None = None) -> bool:
         clean = " ".join(str(text).split())
         if not clean:
             return True
         cached = self.cached_path(clean)
         if cached is not None:
-            return self._play(cached)
+            return self._play_if_current(cached, turn)
         out_path = self._next_wav_path()
-        ok = self._synthesize(clean, out_path)
-        if not ok or self._io_abort.is_set():
-            self._unlink(out_path)
-            return False
-        stored = self._store_cache(clean, out_path)
-        if self._io_abort.is_set():
-            self._unlink(out_path)
-            return False
-        play_path = stored or out_path
         try:
-            return self._play(play_path)
+            if not self._synthesize(clean, out_path) or self._io_abort.is_set():
+                return False
+            stored = self._store_cache(clean, out_path)
+            return self._play_if_current(stored or out_path, turn)
         finally:
             self._unlink(out_path)
 
@@ -2421,7 +2488,7 @@ class PiperTts:
 
     def _ensure_worker(self) -> None:
         with self._cv:
-            if self._worker is not None and self._worker.is_alive():
+            if self._closed or (self._worker is not None and self._worker.is_alive()):
                 return
             self._worker = threading.Thread(target=self._run_worker,
                                              name=f"{self._label.lower()}-speaker", daemon=True)
@@ -2430,30 +2497,36 @@ class PiperTts:
     def _run_worker(self) -> None:
         while True:
             with self._cv:
-                while not self._closed and not self._pending and not self._prerender:
-                    self._cv.wait(timeout=0.25)
-                if self._pending:
-                    item = self._pending.pop(0)
-                    text = item.text
-                    is_speak = True
-                elif self._prerender:
-                    text = self._prerender.pop(0)
-                    is_speak = False
-                elif self._closed:
+                # Leave a line that needs synthesis in the queue while a
+                # background render is running. A cached line at the head
+                # (including a newly arrived urgent alert) can still play.
+                self._cv.wait_for(lambda: self._closed or (
+                    bool(self._pending) and (self._prerender_active is None
+                                             or self.cached_path(self._pending[0].text) is not None)))
+                if self._closed:
                     return
-                else:
-                    continue
-                self._busy = True
-                self._busy_is_speak = is_speak
+                item = self._pending.pop(0)
+                self._active_speech = turn = _SpeechTurn(item.category)
             try:
-                if is_speak:
-                    self._speak_sync(text)
-                else:
-                    self._prerender_one(text)
+                self._speak_sync(item.text, turn=turn)
             finally:
                 with self._cv:
-                    self._busy = False
-                    self._busy_is_speak = False
+                    self._active_speech = None
+                    self._cv.notify_all()
+
+    def _run_prerender(self) -> None:
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._closed or (
+                    bool(self._prerender) and not self._pending and self._active_speech is None))
+                if self._closed:
+                    return
+                self._prerender_active = text = self._prerender.pop(0)
+            try:
+                self._prerender_one(text)
+            finally:
+                with self._cv:
+                    self._prerender_active = None
                     self._cv.notify_all()
 
     def speak(self, text: str, category: str = ANNOUNCE_MANUAL) -> None:
@@ -2486,7 +2559,7 @@ class PiperTts:
             queued = set(self._prerender)
             for text in texts:
                 clean = " ".join(str(text).split())
-                if not clean or clean in queued:
+                if not clean or clean in queued or clean == self._prerender_active:
                     continue
                 if self.cached_path(clean) is not None:
                     continue
@@ -2494,13 +2567,17 @@ class PiperTts:
                 queued.add(clean)
             if not self._prerender:
                 return
+            if self._prerender_worker is None or not self._prerender_worker.is_alive():
+                self._prerender_worker = threading.Thread(target=self._run_prerender,
+                                                          name=f"{self._label.lower()}-prerender",
+                                                          daemon=True)
+                self._prerender_worker.start()
             self._cv.notify_all()
-        self._ensure_worker()
 
     def wait_drained(self, timeout: float = 15.0) -> bool:
         end = time.monotonic() + timeout
         with self._cv:
-            while self._pending or (self._busy and self._busy_is_speak):
+            while self._pending or self._active_speech is not None:
                 remaining = end - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -2508,21 +2585,20 @@ class PiperTts:
             return True
 
     def has_pending_speech(self) -> bool:
-        """True while a spoken line is playing or queued (cache pre-rendering
+        """True while a spoken line is preparing, playing or queued (cache pre-rendering
         does not count). Used to pick a safe point for a voice-switch handoff."""
         with self._cv:
-            return bool(self._pending) or (self._busy and self._busy_is_speak)
+            return bool(self._pending) or self._active_speech is not None
 
     def discard_pending_combat(self) -> int:
-        """Drop queued combat/state announcements that have not started playing.
+        """Drop combat/state announcements that have not started playing.
 
         Manual speech (test voice, explicit lines) and a line already playing
         are kept. Used when the ship or game session changes so old-ship alerts
         do not speak over the new ship."""
         with self._cv:
-            keep = [p for p in self._pending if p.category == ANNOUNCE_MANUAL]
-            dropped = len(self._pending) - len(keep)
-            self._pending[:] = keep
+            dropped = _discard_combat(self._pending, self._active_speech)
+            self._cv.notify_all()
             return dropped
 
     def close(self, drain: bool = True, timeout: float = 15.0) -> None:
@@ -2547,9 +2623,11 @@ class PiperTts:
             self._prerender.clear()
             self._pending.clear()
             self._cv.notify_all()
-            worker = self._worker
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=4.0)
+            workers = (self._worker, self._prerender_worker)
+        deadline = time.monotonic() + 4.0
+        for worker in workers:
+            if worker is not None and worker.is_alive():
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._io_lock:
             self._kill_locked()
 
@@ -2726,6 +2804,10 @@ class StatusWatcher:
     # Journal.*.log after the game rotates journals. Appends still only stat
     # the cached file.
     JOURNAL_RESCAN_INTERVAL_S = 0.5
+    _JOURNAL_NAME = re.compile(
+        r"Journal\.(\d{4}-\d{2}-\d{2}(?:T\d{6})?|\d{12})(?:\.(\d+))?\.log",
+        re.IGNORECASE,
+    )
 
     def __init__(self, journal_dir: Path | None = None):
         self.journal_dir = Path(journal_dir) if journal_dir else default_journal_dir()
@@ -2740,13 +2822,26 @@ class StatusWatcher:
         self._journal_dir_mtime_ns: int | None = None
         self._journal_next_scan = 0.0
         self._journal_file_id: tuple[int, int] | None = None
-        self._journal_key: tuple[int, str] | None = None
+        self._journal_key: tuple[int, int, int, str] | None = None
         self._journal_active_gone = False
         self._journal_archives: set[Path] = set()
 
     @staticmethod
     def _file_id(st: os.stat_result) -> tuple[int, int]:
         return int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0))
+
+    @classmethod
+    def _journal_order(cls, path: Path, st: os.stat_result) -> tuple[int, int, int, str]:
+        match = cls._JOURNAL_NAME.fullmatch(path.name)
+        if match is not None:
+            stamp, part = match.groups()
+            if len(stamp) == 12:  # older YYMMDDhhmmss filename format
+                stamp = "20" + stamp
+            else:
+                stamp = stamp.replace("-", "").upper().replace("T", "").ljust(14, "0")
+            return 1, int(stamp), int(part or 0), path.name
+        # Keep mtime ordering for nonstandard names, below actual game journals.
+        return 0, st.st_mtime_ns, 0, path.name
 
     def read_status(self) -> dict[str, Any] | None:
         """Re-read Status.json only when its mtime changed. Returns last known dict."""
@@ -2798,7 +2893,7 @@ class StatusWatcher:
         except OSError:
             return None
         best: Path | None = None
-        best_key: tuple[int, str] | None = None
+        best_key: tuple[int, int, int, str] | None = None
         for p in entries:
             if p in self._journal_archives:
                 # A known archived journal must not win candidate selection just
@@ -2806,13 +2901,9 @@ class StatusWatcher:
                 # journal so a genuine new one is still picked up immediately.
                 continue
             try:
-                mtime = p.stat().st_mtime_ns
+                key = self._journal_order(p, p.stat())
             except OSError:
                 continue  # rotated away between glob and stat
-            # Elite journal names embed the session timestamp, so the file name
-            # breaks ties when two files share an mtime (coarse filesystem
-            # timestamps or journals created within the same clock tick).
-            key = (mtime, p.name)
             if best_key is None or key > best_key:
                 best, best_key = p, key
         return best
@@ -2883,7 +2974,7 @@ class StatusWatcher:
                 cached_missing = True
             else:
                 cached_size = st.st_size
-                self._journal_key = (int(st.st_mtime_ns), cached_path.name)
+                self._journal_key = self._journal_order(cached_path, st)
                 if self._journal_active_gone:
                     # The active journal was absent on an earlier scan and this
                     # path is now present again: read it as a fresh session.
@@ -2929,14 +3020,12 @@ class StatusWatcher:
             self._journal_offset = st.st_size
             self._journal_partial = b""
             self._journal_file_id = self._file_id(st)
-            scanned_key = (int(st.st_mtime_ns), scanned.name)
+            scanned_key = self._journal_order(scanned, st)
             self._journal_key = scanned_key
             self._journal_initialized = True
             self._journal_active_gone = False
-            # Remember journals that already existed and rank at/below the
-            # attached one: they are archives and must never be replayed if
-            # the active file later disappears. (A file created after the
-            # attach ranks newer and is not archived here.)
+            # Existing journals at or below the active journal's order are
+            # archives, even if their mtime changes later.
             archives: set[Path] = set()
             try:
                 candidates = list(self.journal_dir.glob("Journal.*.log"))
@@ -2949,7 +3038,7 @@ class StatusWatcher:
                     cand_st = candidate.stat()
                 except OSError:
                     continue
-                if (int(cand_st.st_mtime_ns), candidate.name) <= scanned_key:
+                if self._journal_order(candidate, cand_st) <= scanned_key:
                     archives.add(candidate)
             self._journal_archives = archives
             return []
@@ -2960,7 +3049,7 @@ class StatusWatcher:
                 scanned_st = scanned.stat()
             except OSError:
                 return []
-            scanned_key = (int(scanned_st.st_mtime_ns), scanned.name)
+            scanned_key = self._journal_order(scanned, scanned_st)
             cached_key = self._journal_key
             if scanned in self._journal_archives or (
                     cached_key is not None and scanned_key <= cached_key):
@@ -3000,7 +3089,7 @@ class StatusWatcher:
             self._journal_offset = 0
             self._journal_partial = b""
             self._journal_file_id = self._file_id(scanned_st)
-            self._journal_key = (int(scanned_st.st_mtime_ns), scanned.name)
+            self._journal_key = self._journal_order(scanned, scanned_st)
             self._journal_active_gone = False
             events.extend(self._read_journal_events(scanned, scanned_st.st_size))
             return events
@@ -4860,59 +4949,95 @@ def _patch_tts_json(text: str, voice: str, engine: str) -> str | None:
     return text[:m.start()] + head + body + tail + text[m.end():]
 
 
-def save_voice_to_config(path: Path, voice: str, engine: str) -> Path:
-    """Persist tts.voice / tts.engine in a config file, preserving everything else.
-
-    Existing files are edited in place when possible (formatting and unknown keys
-    survive); otherwise the full JSON is rewritten. The merged result is always
-    validated before it replaces the file."""
-    path = Path(path)
-    created = False
-    if path.exists():
-        try:
-            original_text = path.read_text(encoding="utf-8")
-            data = json.loads(original_text)
-        except (OSError, ValueError) as exc:
-            raise ConfigError(f"could not read {path}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ConfigError(f"{path}: top level must be a JSON object")
-    else:
-        original_text = ""
-        data = {}
-        created = True
-    tts = data.get("tts")
-    if not isinstance(tts, dict):
-        tts = {}
-    tts["voice"] = voice
-    tts["engine"] = engine
-    data["tts"] = tts
-    merged = _deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), data)
-    validate_config(merged)  # raises ConfigError before the file is touched
-    new_text: str | None = None
-    if created:
-        data = merged  # a brand-new config.json spells out every default
-    else:
-        new_text = _patch_tts_json(original_text, voice, engine)
-        if new_text is not None:
+@contextmanager
+def _config_write_lock(path: Path) -> Iterator[None]:
+    """Serialize config edits across the HUD thread and separate picker processes."""
+    # Lock a stable sidecar, since config.json itself gets atomically replaced.
+    # Keep the sidecar so all writers continue to lock the same file.
+    lock_path = path.with_name(f".{path.name}.edsc.lock")
+    with lock_path.open("a+b") as lock:
+        deadline = time.monotonic() + 5.0
+        while True:
             try:
-                if json.loads(new_text) != data:
-                    new_text = None
-            except ValueError:
-                new_text = None
-    if new_text is None:
-        new_text = json.dumps(data, indent=2) + "\n"
-    tmp = path.with_name(path.name + ".tmp")
+                if os.name == "nt":
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise ConfigError(f"timed out waiting to save {path}; another write is in progress") from exc
+                time.sleep(0.02)
+        yield  # Closing the handle releases the lock, including on errors.
+
+
+def _save_config_fields(path: Path, section: str, values: dict[str, Any],
+                        patch_text: Callable[..., str | None]) -> Path:
+    """Read, validate and replace a config under the same cross-process lock."""
+    path = Path(path)
+    tmp: Path | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(new_text, encoding="utf-8", newline="\n")
-        os.replace(tmp, path)
+        target = path.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with _config_write_lock(target):
+            try:
+                original = target.read_bytes().decode("utf-8")
+            except FileNotFoundError:
+                original = None
+                data: dict[str, Any] = {}
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"could not read {path}: {exc}") from exc
+            else:
+                try:
+                    data = json.loads(original)
+                except ValueError as exc:
+                    raise ConfigError(f"could not read {path}: {exc}") from exc
+                if not isinstance(data, dict):
+                    raise ConfigError(f"{path}: top level must be a JSON object")
+            current = data.get(section)
+            data[section] = {**(current if isinstance(current, dict) else {}), **values}
+            merged = _deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), data)
+            validate_config(merged)
+
+            updated: str | None = None
+            if original is None:
+                data = merged  # spell out defaults for a new config
+            else:
+                updated = patch_text(original, **values)
+                if updated is not None:
+                    try:
+                        if json.loads(updated) != data:
+                            updated = None
+                    except ValueError:
+                        updated = None
+            if updated is None:
+                updated = json.dumps(data, indent=2) + "\n"
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                             dir=target.parent, prefix=f".{target.name}.",
+                                             suffix=".tmp", delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(updated)
+            os.replace(tmp, target)
+            tmp = None
     except OSError as exc:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
         raise ConfigError(f"could not write {path}: {exc}") from exc
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return path
+
+
+def save_voice_to_config(path: Path, voice: str, engine: str) -> Path:
+    """Persist tts.voice / tts.engine in a config file, preserving other settings."""
+    return _save_config_fields(path, "tts", {"voice": voice, "engine": engine}, _patch_tts_json)
 
 
 def _patch_hud_json(text: str, position: str, x: int, y: int) -> str | None:
@@ -4937,65 +5062,15 @@ def _patch_hud_json(text: str, position: str, x: int, y: int) -> str | None:
 
 
 def save_hud_position_to_config(path: Path, *, position: str, x: int = 0, y: int = 0) -> Path:
-    """Persist the HUD position (``hud.position`` = "free" + x/y, or "anchor") in a config file.
-
-    Existing files are edited in place when possible (formatting and unknown
-    keys survive); otherwise the JSON is rewritten. The merged result is always
-    validated before it replaces the file."""
+    """Persist the HUD position in a config file, preserving other settings."""
     if position not in ("anchor", "free"):
         raise ConfigError("'hud.position' must be \"anchor\" or \"free\"")
     for name, value in (("x", x), ("y", y)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or (isinstance(value, float) and not value.is_integer())):
             raise ConfigError(f"'hud.{name}' must be an integer")
-    x, y = int(x), int(y)
-    path = Path(path)
-    created = False
-    if path.exists():
-        try:
-            original_text = path.read_text(encoding="utf-8")
-            data = json.loads(original_text)
-        except (OSError, ValueError) as exc:
-            raise ConfigError(f"could not read {path}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ConfigError(f"{path}: top level must be a JSON object")
-    else:
-        original_text = ""
-        data = {}
-        created = True
-    hud = data.get("hud")
-    if not isinstance(hud, dict):
-        hud = {}
-    hud["position"] = position
-    hud["x"] = x
-    hud["y"] = y
-    data["hud"] = hud
-    merged = _deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), data)
-    validate_config(merged)  # raises ConfigError before the file is touched
-    new_text: str | None = None
-    if created:
-        data = merged  # a brand-new config.json spells out every default
-    else:
-        new_text = _patch_hud_json(original_text, position, x, y)
-        if new_text is not None:
-            try:
-                if json.loads(new_text) != data:
-                    new_text = None
-            except ValueError:
-                new_text = None
-    if new_text is None:
-        new_text = json.dumps(data, indent=2) + "\n"
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(new_text, encoding="utf-8", newline="\n")
-        os.replace(tmp, path)
-    except OSError as exc:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise ConfigError(f"could not write {path}: {exc}") from exc
-    return path
+    return _save_config_fields(path, "hud", {"position": position, "x": int(x), "y": int(y)},
+                               _patch_hud_json)
 
 
 # ---------------------------------------------------------------------------
@@ -5035,7 +5110,7 @@ def _console_python_exe() -> str:
 def _picker_command(args: argparse.Namespace) -> list[str]:
     cmd = [_console_python_exe(), str(Path(__file__).resolve()), "--pick-voice"]
     if getattr(args, "config", None):
-        cmd += ["--config", str(args.config)]
+        cmd += ["--config", str(config_path_for_args(args).resolve())]
     return cmd
 
 
@@ -5376,7 +5451,7 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
             return False
 
     def _discard_combat_speech() -> None:
-        """Drop queued old-ship/old-session combat callouts; keep manual speech."""
+        """Drop old-ship combat callouts that haven't played; keep manual speech."""
         if tts is None:
             return
         purge = getattr(tts, "discard_pending_combat", None)
@@ -5696,12 +5771,12 @@ def run_live(cfg: AppConfig, args: argparse.Namespace) -> int:
                     con.debug(f"poll: shield={sample.ratio * 100:.2f}% hull="
                               f"{'n/a' if sample.hull_ratio is None else f'{sample.hull_ratio * 100:.2f}%'} "
                               f"entity=0x{sample.entity:X} slot=0x{sample.slot_addr:X}")
-            elif tracker is not None and freshness.last_valid_at is not None:
+            elif tracker is not None:
                 # Readings are missing: allow a brief transient failure without
-                # flicker, then stop presenting the last sample as live.
+                # flicker, but don't count samples across it as consecutive.
+                state.clear_pending()
                 just_stale, gap = freshness.check_missing(time.monotonic())
                 if just_stale:
-                    state.clear_pending()
                     if hud is not None:
                         hud.set_searching()
                     if tray is not None:
@@ -6722,7 +6797,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-
-

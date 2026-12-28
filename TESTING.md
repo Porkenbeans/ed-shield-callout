@@ -9,9 +9,9 @@ layer 4 is the real end-to-end check in game.
 python -B -m unittest -v test_ed_shield_callout test_stability_1_5_5 test_callout_followup test_callout_edge_cases
 ```
 
-Expected: `OK` - 208 tests total: 102 tests in `test_ed_shield_callout.py`,
+Expected: `OK` - 218 tests total: 104 tests in `test_ed_shield_callout.py`,
 94 v1.5.5 stability/reliability regressions in `test_stability_1_5_5.py`,
-9 follow-up regressions in `test_callout_followup.py`, and 3 edge-case
+11 follow-up regressions in `test_callout_followup.py`, and 9 edge-case
 regressions in `test_callout_edge_cases.py` (failed StatusManager reads,
 priority speech queue under a busy worker, simultaneous low-shields warning +
 critical hull retention, rapid 90..10 decile cascade replacement, single-sample rearm rejection,
@@ -23,9 +23,13 @@ independent threshold highlights, ship/session/game exit clearing of old-ship
 alerts and queued speech, tray refresh with `status_line` off, unique temporary
 WAV/`.part` paths across overlapping engines and requests, forced-close
 cancellation of stalled synthesis without caching or leftover temp files, normal
-drain when requested, config compatibility, clean shutdown).
+drain when requested, config compatibility, clean shutdown). The v1.5.7
+regressions also cover ambiguous fuel matches and provisional lock revalidation,
+missed shield/hull samples, journal ordering by filename despite copied archive
+timestamps, cached alerts during active rendering, old-ship alerts in preparation,
+and overlapping voice/HUD saves in separate processes.
 
-The 102 tests cover the Cobra XOR-float codec, fuel/defence/
+The 104 tests cover the Cobra XOR-float codec, fuel/defence/
 StatusManager parsers, the threshold state machine (baseline, confirm samples,
 burst crossing, hysteresis, shields-down, per-threshold warning phrases,
 default 90/80/70/60/50/40/30/20/10 decile shield warnings and their hysteresis,
@@ -462,7 +466,8 @@ pause in memory reads). Focus changes alone (alt-tab) may not interrupt memory
 reads and are not a reliable way to simulate missing telemetry; the
 deterministic offline suite covers the timer paths. Watch:
 - 1-2 missed polls: no HUD flicker, no false warnings, tray still shows the
-  live shield value.
+  live shield value. A missing sample breaks a pending confirmation immediately.
+  If only hull is missing, shield confirmations continue normally.
 - Missing for about a second (`max(1 s, 3 / poll_hz)`): HUD switches to
   `SEARCHING FOR SHIP`, tray status becomes `Waiting for fresh ship telemetry`,
   and the log prints `Telemetry stale for ... (no valid readings); HUD and tray
@@ -490,15 +495,15 @@ current line and any already-queued line before the new voice takes over; the
 confirmed alert must not be cut off and you should never hear two voices at
 once. A failed/unsupported voice switch should keep the previous voice
 working. If you swap ships / die and redeploy / exit the game while an
-old-ship alert is still queued or its toast/red highlights are visible, the old
-unspoken combat lines must not play over the new session, and the old toast and
-threshold highlights should clear before the fresh baseline (a manual **Test
-voice** line may still finish). Quitting while a new voice is still loading or
-while a synthesis request is stalled should return promptly and leave no
+old-ship alert is still queued or being synthesized, it must not start playing
+over the new session. The old toast and threshold highlights should clear before
+the fresh baseline (a manual **Test voice** line may still finish).
+Quitting while a new voice is still loading or a synthesis request is stalled
+should return promptly and leave no
 temporary WAV/`.part` files behind in `%TEMP%\ed_shield_callout_tts` or
 `tts/cache/`.
 
-**Test journal rotation / archived journal (v1.5.5):** during a live session
+**Test journal rotation / archived journal:** during a live session
 watch the log across an Elite journal rotation (new session / ship change).
 Unread complete lines from the end of the old journal should be processed once,
 before the new journal's first lines; after the switch the old archived

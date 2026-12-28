@@ -733,6 +733,36 @@ class MemoryReaderTests(unittest.TestCase):
         self.assertEqual(sample.entity, world.player_entity)
         self.assertAlmostEqual(sample.ratio, 0.823, places=5)
 
+    def test_tied_fuel_matches_never_select_first_ship_or_use_fallback(self) -> None:
+        world = World().build()
+        world.fuel_slot(world.fuel_slab, 0x80, world.npc_entity, main_cur=28.42,
+                        res_cur=0.63, burn=0.0004)
+        tracker = make_tracker(world)
+        self.assertIsNone(tracker.poll())
+        self.assertIn("tie", tracker._lock_problem)
+
+        # Only the NPC's DefenceSystem is ready, which cannot break the tie.
+        world.mem.write(world.def_slab + 0x700, b"\x00" * 8)
+        self.assertIsNone(tracker.poll())
+        world.def_slot(world.def_slab, 0x700, world.player_entity, shield=0.823)
+        world.fuel_slot(world.fuel_slab, 0x80, world.npc_entity, main_cur=12.0,
+                        res_cur=0.63, burn=0.0004)
+        self.assertEqual(tracker.poll().entity, world.player_entity)
+
+    def test_provisional_defence_lock_is_corrected_when_fuel_appears(self) -> None:
+        world = World().build(with_fuel=False)
+        world.mem.write(world.def_slab + 0x700, b"\x00" * 8)
+        tracker = make_tracker(world)
+        self.assertEqual(tracker.poll().entity, world.npc_entity)
+
+        world.fuel_slab = world._new_slab()
+        world._attach_anchor(ANCHOR_FUEL, world.fuel_slab)
+        world.fuel_slot(world.fuel_slab, 0x500, world.player_entity, main_cur=28.42,
+                        res_cur=0.63, burn=0.0004)
+        world.def_slot(world.def_slab, 0x700, world.player_entity, shield=0.823)
+        self.assertIsNone(tracker.poll(), "Must stop returning the provisional ship immediately")
+        self.assertEqual(tracker.poll().entity, world.player_entity)
+
     def test_poll_reflects_live_changes(self) -> None:
         world = World().build()
         tracker = make_tracker(world)
@@ -1549,7 +1579,7 @@ class TtsQueueCacheTests(unittest.TestCase):
             self.rendered: list[str] = []
             self.delay = float(kw.pop("delay", 0.05)) if "delay" in kw else 0.05
 
-        def _speak_sync(self, text: str) -> bool:
+        def _speak_sync(self, text: str, *, turn=None) -> bool:
             self.spoken.append(text)
             time.sleep(self.delay)
             return True

@@ -122,6 +122,34 @@ class FollowupLiveTests(unittest.TestCase):
         self.assertEqual(h.run(), 0)
         self.assertEqual(h.console.announcements, [])
 
+    def test_missed_poll_breaks_confirmation_without_hiding_live_hud(self):
+        def script(h, i, now):
+            if i == 2:
+                return None
+            return h.sample(1.0 if i == 0 else 0.49, hull=1.0 if i == 0 else 0.49)
+
+        h = sim.LiveHarness(self, script, quit_at=1000.5)
+        self.assertEqual(h.run(), 0)
+        self.assertEqual([(a[0], a[3]) for a in h.console.announcements], [
+            ("Shields are at 50 percent", h.poll_counts[4]),
+            ("Hull is at 50 percent", h.poll_counts[4]),
+        ])
+        self.assertEqual(h.hud.searching_times, [])
+
+    def test_missing_hull_breaks_only_hull_confirmation(self):
+        def script(h, i, now):
+            if i == 0:
+                return h.sample(1.0)
+            return h.sample(0.49, hull=0.49 if i == 1 or i >= 42 else None)
+
+        h = sim.LiveHarness(self, script, quit_at=1002.5)
+        self.assertEqual(h.run(), 0)
+        self.assertEqual([(a[0], a[3]) for a in h.console.announcements], [
+            ("Shields are at 50 percent", h.poll_counts[2]),
+            ("Hull is at 50 percent", h.poll_counts[43]),
+        ])
+        self.assertEqual(h.hud.searching_times, [])
+
     def test_switching_voices_preserves_current_ship_critical_speech(self):
         def picker(h, proc):
             if proc.returncode is None:

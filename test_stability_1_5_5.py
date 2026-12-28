@@ -302,7 +302,9 @@ class _BlockingTTS(esc.PiperTts):
     def arm_gate(self) -> None:
         self._gate.clear()
 
-    def _speak_sync(self, text: str) -> bool:
+    def _speak_sync(self, text: str, *, turn=None) -> bool:
+        if not esc._begin_speech(self._cv, self._io_abort, turn):
+            return False
         self._calls += 1
         self.spoken.append(text)
         if self._calls == 1:
@@ -556,7 +558,7 @@ class SpeechPriorityTests(unittest.TestCase):
             release = threading.Event()
             spoken: list[str] = []
 
-            def fake_sync(text: str) -> bool:
+            def fake_sync(text: str, *, turn=None) -> bool:
                 spoken.append(text)
                 if len(spoken) == 1:
                     started.set()
@@ -587,7 +589,7 @@ class SpeechPriorityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tts = _BlockingTTS(td, drop_stale=False)
             try:
-                tts.speak("blocker line", category=esc.ANNOUNCE_MANUAL)
+                tts.speak("Playing alert", category=esc.ANNOUNCE_SHIELD_WARNING)
                 self.assertTrue(tts.started.wait(2.0))
                 self.assertTrue(tts.has_pending_speech())
                 tts.speak(_OFFLINE, category=esc.ANNOUNCE_CRITICAL_OFFLINE)
@@ -597,7 +599,7 @@ class SpeechPriorityTests(unittest.TestCase):
                 tts.release.set()
                 self.assertTrue(tts.wait_drained(timeout=5.0))
                 self.assertFalse(tts.has_pending_speech())
-                self.assertEqual(tts.spoken, ["blocker line", "voice test"])
+                self.assertEqual(tts.spoken, ["Playing alert", "voice test"])
             finally:
                 tts.release.set()
                 tts.close(drain=False)
@@ -605,21 +607,29 @@ class SpeechPriorityTests(unittest.TestCase):
     def test_has_pending_speech_ignores_prerender_only_work(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tts = _BlockingTTS(td)
+            prerendering = threading.Event()
+            finish_render = threading.Event()
+
+            def hold_render(_text):
+                prerendering.set()
+                finish_render.wait(5.0)
+
             try:
-                with tts._cv:
-                    tts._busy = True
-                    tts._busy_is_speak = False
-                self.assertFalse(tts.has_pending_speech())
-                with tts._cv:
-                    tts._busy_is_speak = True
-                self.assertTrue(tts.has_pending_speech())
-                with tts._cv:
-                    tts._busy = False
-                    tts._busy_is_speak = False
-                    tts._pending.append(esc._PendingSpeech(
-                        _OFFLINE, esc.ANNOUNCE_CRITICAL_OFFLINE, 100, 1))
-                self.assertTrue(tts.has_pending_speech())
+                with mock.patch.object(tts, "_prerender_one", side_effect=hold_render):
+                    tts.prerender(["background line"])
+                    self.assertTrue(prerendering.wait(2.0))
+                    self.assertFalse(tts.has_pending_speech())
+                    tts.speak(_OFFLINE, category=esc.ANNOUNCE_CRITICAL_OFFLINE)
+                    self.assertTrue(tts.has_pending_speech())
+                    finish_render.set()
+                    self.assertTrue(tts.started.wait(2.0))
+                    self.assertTrue(tts.has_pending_speech())
+                    tts.release.set()
+                    self.assertTrue(tts.wait_drained(timeout=2.0))
+                    self.assertFalse(tts.has_pending_speech())
             finally:
+                finish_render.set()
+                tts.release.set()
                 tts.close(drain=False)
 
     def test_sapi_discard_pending_combat_keeps_playing_line_and_manual_speech(self) -> None:
@@ -628,7 +638,7 @@ class SpeechPriorityTests(unittest.TestCase):
         release = threading.Event()
         spoken: list[str] = []
 
-        def fake_sync(text: str) -> bool:
+        def fake_sync(text: str, *, turn=None) -> bool:
             spoken.append(text)
             if len(spoken) == 1:
                 started.set()
@@ -930,7 +940,7 @@ class HudPriorityAndLabelTests(unittest.TestCase):
 
 class ConfigCompatibilityTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(esc.APP_VERSION, "1.5.6")
+        self.assertEqual(esc.APP_VERSION, "1.5.7")
 
     def test_minimal_legacy_config_gets_v155_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2405,7 +2415,7 @@ class VoicePickerProcessTests(unittest.TestCase):
         self.assertEqual(len(made), 1)
         cmd, kw, proc = made[0]
         self.assertIn("--pick-voice", cmd)
-        self.assertIn("cfg.json", cmd)
+        self.assertEqual(cmd[cmd.index("--config") + 1], str(Path("cfg.json").resolve()))
         self.assertEqual(kw["cwd"], str(esc.SCRIPT_DIR))
         self.assertEqual(kw["env"].get("ED_SHIELD_CONSOLE_HOLD"), "1")
         self.assertIsNone(picker.poll())          # still running
