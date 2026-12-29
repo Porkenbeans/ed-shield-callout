@@ -1,0 +1,23 @@
+{
+  "code": "cobramkiii",
+  "name": "Cobra Mk III",
+  "asset": "web/assets/ships/cobra-mk-iii.glb",
+  "triangles": 11530,
+  "editable_parts": 88,
+  "materials": 8,
+  "reference_dimensions_m": [
+    44.0,
+    8.0,
+    27.1
+  ],
+  "measured_dimensions_m": [
+    43.982234954833984,
+    8.002157211303711,
+    27.113550186157227
+  ],
+  "asset_bytes": 705176,
+  "sha256": "6f12f7f083dffb411a23a65b411fd4d36143a9144a953de1d278a941e8c0048a",
+  "status": "reference-prototype",
+  "visual_approval": "pending user review",
+  "public_distribution_cleared": false
+}

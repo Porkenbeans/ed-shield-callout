@@ -1,8 +1,14 @@
 # Python
+.venv/
+lib/
+runtime/
+*.blend1
+*.blend2
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.opencode/
 
 # Runtime output
 *.log
@@ -13,10 +19,14 @@ tts/cache/
 # Personal user config (the release zip / voice picker create it; built-in
 # defaults apply when it is absent - see the sample in README.md)
 config.json
+settings.json
+session.json
+*.lock
 
-# Build output (rebuilt with launcher\build_launcher.bat and by packaging the release zip)
+# Build output (rebuilt with build.ps1 and tools/package_release.py)
 dist/
 ED-Shield-Callout.exe
+ED-Ship-Monitor.exe
 
 # Local-only folders and work files
 for-review/

@@ -1,0 +1,52 @@
+{
+  "python": {
+    "name": "Python",
+    "slug": "python",
+    "dimensions_metres": [58.1, 18.0, 87.8],
+    "official_page": "https://www.elitedangerous.com/en-US/store/ships/python",
+    "overview_image": "https://cms-cdn.zaonce.net/2024-03/ed_python_shipyard.jpg",
+    "anatomy_reference": "https://siriuscorp.cc/edsa/python.svg",
+    "landmarks": ["long angular wedge", "inset forward cockpit", "broad clipped stern", "paired main engines and central auxiliary", "recessed dorsal machinery"],
+    "review_limits": "Hidden internal structure and fine surface fittings are approximate; no deployed equipment or cosmetics."
+  },
+  "krait_mkii": {
+    "name": "Krait Mk II",
+    "slug": "krait-mk-ii",
+    "dimensions_metres": [72.0, 13.5, 73.3],
+    "official_page": "https://www.elitedangerous.com/en-US/store/ships/krait-mk-ii",
+    "overview_image": "https://cms-cdn.zaonce.net/2024-04/ed_kraitmk2_shipyard.jpg",
+    "anatomy_reference": "https://siriuscorp.cc/edsa/krait-mk-ii.svg",
+    "landmarks": ["wide triangular planform", "forward underslung cockpit", "two projecting forward spars", "three rear engine apertures", "closed ventral fighter-bay doors"],
+    "review_limits": "Spar sections, underside machinery and individual panel edges need comparison with additional game views."
+  },
+  "anaconda": {
+    "name": "Anaconda",
+    "slug": "anaconda",
+    "dimensions_metres": [61.8, 31.0, 152.4],
+    "official_page": "https://www.elitedangerous.com/en-US/store/ships/anaconda",
+    "overview_image": "https://cms-cdn.zaonce.net/2024-04/ed_anaconda_shipyard.jpg",
+    "anatomy_reference": "https://siriuscorp.cc/edsa/anaconda.svg",
+    "landmarks": ["long tapering bow", "tiered aft dorsal superstructure", "raised aft bridge", "deep lower hull", "paired stern engine groups"],
+    "review_limits": "Underside contours and minor mechanical fittings are approximate. No paint wear or damage textures."
+  },
+  "cutter": {
+    "name": "Imperial Cutter",
+    "slug": "imperial-cutter",
+    "dimensions_metres": [111.1, 33.4, 192.6],
+    "official_page": "https://www.elitedangerous.com/en-US/store/ships/imperial-cutter",
+    "overview_image": "https://cms-cdn.zaonce.net/2024-03/ed_cutter_shipyard.jpg",
+    "anatomy_reference": "https://siriuscorp.cc/edsa/imperial-cutter.svg",
+    "landmarks": ["smooth elongated central fuselage", "forward dark canopy", "swept connecting wings", "two separate outboard nacelles", "wide rear engine exhausts"],
+    "review_limits": "Compound curves and underside details are a first-pass reference approximation, not a certified game mesh."
+  },
+  "cobramkiii": {
+    "name": "Cobra Mk III",
+    "slug": "cobra-mk-iii",
+    "dimensions_metres": [44.0, 8.0, 27.1],
+    "official_page": "https://www.elitedangerous.com/en-US/store/ships/cobra-mk-iii",
+    "overview_image": "https://cms-cdn.zaonce.net/2024-04/ed_cobramk3_shipyard.jpg",
+    "anatomy_reference": "https://siriuscorp.cc/edsa/cobra-mk-iii.svg",
+    "landmarks": ["broad shallow hexagonal wedge", "inset forward cockpit", "clipped shoulder tips", "twin rear engine apertures", "recessed aft dorsal vents"],
+    "review_limits": "Closed equipment covers and small fittings are approximate. This is Mk III, not Mk IV or Mk V."
+  }
+}

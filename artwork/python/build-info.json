@@ -1,0 +1,23 @@
+{
+  "code": "python",
+  "name": "Python",
+  "asset": "web/assets/ships/python.glb",
+  "triangles": 15618,
+  "editable_parts": 118,
+  "materials": 8,
+  "reference_dimensions_m": [
+    58.1,
+    18.0,
+    87.8
+  ],
+  "measured_dimensions_m": [
+    58.06732177734375,
+    17.711999893188477,
+    87.84390258789062
+  ],
+  "asset_bytes": 1017532,
+  "sha256": "fb62737c36d1ff2f5df4dadd0cedafa43cda2784ee8d36fd4329f20d1e15254a",
+  "status": "reference-prototype",
+  "visual_approval": "pending user review",
+  "public_distribution_cleared": false
+}

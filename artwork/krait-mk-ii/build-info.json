@@ -1,0 +1,23 @@
+{
+  "code": "krait_mkii",
+  "name": "Krait Mk II",
+  "asset": "web/assets/ships/krait-mk-ii.glb",
+  "triangles": 12352,
+  "editable_parts": 114,
+  "materials": 7,
+  "reference_dimensions_m": [
+    72.0,
+    13.5,
+    73.3
+  ],
+  "measured_dimensions_m": [
+    71.92068481445312,
+    13.486499786376953,
+    73.33665084838867
+  ],
+  "asset_bytes": 744628,
+  "sha256": "d53b4a2bdb6a19e5053e0eb503e877d10b3defa631dffa54f596faeaeda162de",
+  "status": "reference-prototype",
+  "visual_approval": "pending user review",
+  "public_distribution_cleared": false
+}

@@ -1,0 +1,4 @@
+# Generated model metadata is text; meshes must never be line-ending converted.
+artwork/**/*.json text eol=lf
+*.blend binary
+*.glb binary

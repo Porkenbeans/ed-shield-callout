@@ -1,0 +1,23 @@
+{
+  "code": "anaconda",
+  "name": "Anaconda",
+  "asset": "web/assets/ships/anaconda.glb",
+  "triangles": 19216,
+  "editable_parts": 129,
+  "materials": 8,
+  "reference_dimensions_m": [
+    61.8,
+    31.0,
+    152.4
+  ],
+  "measured_dimensions_m": [
+    61.77620315551758,
+    31.755383491516113,
+    152.4761962890625
+  ],
+  "asset_bytes": 1222768,
+  "sha256": "b194e24bb15838aec41b8a50483f2303cab112b2ef4cdcd38fffeb876634ab44",
+  "status": "reference-prototype",
+  "visual_approval": "pending user review",
+  "public_distribution_cleared": false
+}

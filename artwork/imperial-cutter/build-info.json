@@ -1,0 +1,23 @@
+{
+  "code": "cutter",
+  "name": "Imperial Cutter",
+  "asset": "web/assets/ships/imperial-cutter.glb",
+  "triangles": 15800,
+  "editable_parts": 89,
+  "materials": 8,
+  "reference_dimensions_m": [
+    111.1,
+    33.4,
+    192.6
+  ],
+  "measured_dimensions_m": [
+    111.0999984741211,
+    33.400001525878906,
+    192.69630432128906
+  ],
+  "asset_bytes": 935964,
+  "sha256": "e8c8db2f0c76441ff329d10e45a3aac6a903597b35aa803a6a9ee265f27f90bb",
+  "status": "reference-prototype",
+  "visual_approval": "pending user review",
+  "public_distribution_cleared": false
+}

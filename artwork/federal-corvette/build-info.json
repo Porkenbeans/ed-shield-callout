@@ -1,0 +1,12 @@
+{
+  "asset": "web\\assets\\ships\\federal-corvette.glb",
+  "triangles": 18570,
+  "editable_parts": 183,
+  "materials": 8,
+  "reference_dimensions_m": [
+    87.2,
+    28.3,
+    167.8
+  ],
+  "status": "reference-prototype"
+}
