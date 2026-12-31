@@ -11,12 +11,14 @@ from itertools import pairwise
 from vendor import ed_shield_callout as engine
 
 from .journal import SHIP_NAMES, ShipMetadata, finite, status_details
+from .recharge import ShieldRecharge
 from .status import OfficialStatus, process_started_at
 from .travel import MODES as TRAVEL_MODES
 from .travel import TravelState
 
 LOG = logging.getLogger(__name__)
 RESET_EVENTS = {"Loadout", "ShipyardSwap", "Resurrect", "Died"}
+DEMO_PERIOD = 66.0
 
 
 def reader_config(journal_dir: str = "", overrides: dict | None = None) -> engine.AppConfig:
@@ -31,7 +33,7 @@ def reader_config(journal_dir: str = "", overrides: dict | None = None) -> engin
 
 def demo_sample(elapsed: float) -> tuple[float, float, float]:
     """An explicitly labelled, repeatable shields-loss/recovery demonstration."""
-    phase = elapsed % 66.0
+    phase = elapsed % DEMO_PERIOD
     keyframes = [(0, 88.4), (9, 88.4), (24, 24.0), (31, 0.0), (37, 0.0), (60, 100.0), (66, 88.4)]
     shield = 88.4
     for (t0, p0), (t1, p1) in pairwise(keyframes):
@@ -60,6 +62,9 @@ class TelemetryController:
         self._event_id = 0
         self._last_history = 0.0
         self._last_received: float | None = None
+        self._shield_epoch = 0
+        self._shield_source = None
+        self._recharge = ShieldRecharge()
         self._state = self._blank("demo" if demo else "waiting", "Starting ship monitor")
 
     @staticmethod
@@ -67,6 +72,7 @@ class TelemetryController:
         return {
             "mode": mode, "message": message, "shield_pct": None, "hull_pct": None,
             "shield_mj": None, "shield_max_mj": None, "shields_up": None,
+            "shield_online": None, "shield_eta_s": None, "shield_recharging": False,
             "fuel_main": None, "fuel_reservoir": None, "pips": None, "flags": None,
             "ship": dict(ShipMetadata().data), "telemetry_hz": 20, "model": "stylized",
             "last_sample_at": None,
@@ -94,7 +100,8 @@ class TelemetryController:
                 for key in ("shield_pct", "hull_pct", "shield_mj", "shield_max_mj", "shields_up",
                             "fuel_main", "fuel_reservoir", "pips", "flags"):
                     result[key] = None
-                result.update(mode="stale", message="Waiting for fresh ship telemetry")
+                result.update(mode="stale", message="Waiting for fresh ship telemetry",
+                              shield_online=None, shield_eta_s=None, shield_recharging=False)
             return result
 
     def set_mode(self, mode: str) -> None:
@@ -193,14 +200,25 @@ class TelemetryController:
             shield = min(100.0, max(0.0, sample.ratio * 100.0))
             hull = None if sample.hull_ratio is None else min(100.0, max(0.0, sample.hull_ratio * 100.0))
             maximum = finite(sample.shield_max_mj)
+            now = time.monotonic()
+            source = (demo, generation, sample.entity, metadata.code, metadata.data["ident"], metadata.session_started)
+            mode = "demo" if demo else "live"
+            last_max = self._state["shield_max_mj"]
+            capacity_changed = (last_max and maximum and abs(last_max - maximum) > last_max * 0.002)
+            if (source != self._shield_source or self._state["mode"] != mode or capacity_changed
+                    or self._last_received is None or not 0 <= now - self._last_received < 1.5):
+                self._shield_epoch += 1
+                self._shield_source = source
+                self._recharge = ShieldRecharge()
+            eta = self._recharge.update(now, shield, shields_up)
             self._state.update(
-                mode="demo" if demo else "live", message="Simulated flight · not game data" if demo else "Receiving live ship telemetry",
+                mode=mode, message="Simulated flight · not game data" if demo else "Receiving live ship telemetry",
                 shield_pct=shield, hull_pct=hull, shield_max_mj=maximum,
                 shield_mj=None if maximum is None else sample.ratio * maximum,
                 shields_up=shields_up, ship=dict(metadata.data), last_sample_at=time.time(), **details,
-                telemetry_hz=self.config.poll_hz,
+                shield_online=self._recharge.online, shield_eta_s=eta, shield_recharging=self._recharge.recharging,
+                telemetry_hz=self.config.poll_hz, shield_epoch=self._shield_epoch,
             )
-            now = time.monotonic()
             self._last_received = now
             if now - self._last_history >= 0.5:
                 self._history.append({"time": time.time(), "shield": round(shield, 2),
@@ -250,13 +268,14 @@ class TelemetryController:
         start = time.monotonic()
         while self._active(generation):
             elapsed = time.monotonic() - start
+            phase = elapsed % DEMO_PERIOD
             ratio, hull, maximum = demo_sample(elapsed)
             sample = engine.ShieldSample(ratio, hull, maximum, None, 0, 0, time.monotonic())
             details = {
-                "fuel_main": max(0.0, 25.64 - (elapsed % 66) * 0.002), "fuel_reservoir": 0.79,
+                "fuel_main": max(0.0, 25.64 - phase * 0.002), "fuel_reservoir": 0.79,
                 "pips": [2.0, 2.0, 2.0], "flags": {"docked": False, "landed": False, "gear": False,
                 "supercruise": False, "hardpoints": False, "cargo_scoop": False,
-                "overheating": False, "danger": ratio < 0.25},
+                "overheating": 19 <= phase < 29, "danger": ratio < 0.25},
             }
             self._publish(sample, metadata, details, demo=True, generation=generation, shields_up=ratio > 0)
             with self._lock:

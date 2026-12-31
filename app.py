@@ -60,7 +60,9 @@ class Application:
         result = self.monitor.snapshot()
         result.update(version=__version__, speech=self.speech.snapshot(), native_window=self.native,
                       always_on_top=self.settings.values["always_on_top"],
-                      travel_effects=self.settings.values["travel_effects"])
+                      travel_effects=self.settings.values["travel_effects"],
+                      shield_ripples=self.settings.values["shield_ripples"],
+                      shield_transitions=self.settings.values["shield_transitions"])
         return result
 
     def action(self, payload: dict):
@@ -72,15 +74,15 @@ class Application:
                 self.monitor.set_demo_ship(payload.get("value"))
             elif action == "demo_travel":
                 self.monitor.set_demo_travel(payload.get("value"))
-            elif action in {"voice", "topmost", "travel_effects"}:
+            elif action in {"voice", "topmost", "travel_effects", "shield_ripples", "shield_transitions"}:
                 enabled = payload.get("value")
                 if type(enabled) is not bool:
                     raise ValueError("Expected a boolean")
                 if action == "voice":
                     self.speech.set_enabled(enabled)
                     self.settings.save(voice_enabled=enabled)
-                elif action == "travel_effects":
-                    self.settings.save(travel_effects=enabled)
+                elif action != "topmost":
+                    self.settings.save(**{action: enabled})
                 elif self.window is not None:
                     set_native_topmost(self.window, enabled)
                     self.settings.save(always_on_top=enabled)

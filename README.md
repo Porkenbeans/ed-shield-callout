@@ -1,10 +1,11 @@
 # ED Shield Callout
 
-**Live shield and hull voice callouts, now with a standalone 3D ship window.**
-Version **2.0.0** promotes the Ship Monitor prototype to the main application
-in the existing [ED Shield Callout repository](https://github.com/Porkenbeans/ed-shield-callout).
-The verified 1.5.7 reader and threshold logic are retained; the old HUD/tray
-interface is replaced by a resizable Windows dashboard.
+**Live shield and hull voice callouts with a standalone 3D ship window.**
+
+**Version 2.1.0** adds an estimated time to full charge, shield damage ripples,
+collapse and restoration animations, and a combined shield and hull history.
+The resizable Windows dashboard uses the same reader and warning thresholds as
+version 2.0.0.
 
 [Download the latest release](https://github.com/Porkenbeans/ed-shield-callout/releases/latest)
 · [Changes](CHANGELOG.md) · [Testing](TESTING.md) · [Credits](THIRD_PARTY.md)
@@ -19,8 +20,8 @@ Requires **64-bit Windows 10/11**, **64-bit Python 3.12**, and the **Microsoft
 Edge WebView2 Runtime**. Python and WebView2 are not bundled. Blender is not
 needed to run the app.
 
-1. Download **`ED-Shield-Callout-2.0.0.zip`** from Releases, not GitHub's
-   automatically generated source archive.
+1. Download **[ED-Shield-Callout-2.1.0.zip](https://github.com/Porkenbeans/ed-shield-callout/releases/download/v2.1.0/ED-Shield-Callout-2.1.0.zip)**.
+   GitHub's automatic source archives omit the voice assets and installed libraries.
 2. Extract the complete folder somewhere writable. Do not run it inside the ZIP
    or move the EXE away from `app.py`, `lib/`, `web/`, `vendor/` and `tts/`.
 3. Run **`ED-Shield-Callout.exe`**. UI libraries, the offline Kokoro model and
@@ -32,7 +33,14 @@ This is a Python-dependent portable release, **not** a fully standalone EXE.
 If Python is installed in an unusual location, set `ED_SHIELD_PYTHON` to the
 Python 3.12 executable or its installation folder.
 
-## Upgrading from 1.x or Ship Monitor
+## Upgrading
+
+**From 2.0.0:** Close Callout, extract the release to a new folder, and launch
+`ED-Shield-Callout.exe` there. Run `create_shortcut.ps1` if you use a desktop
+shortcut. Your existing v2 settings carry over. Both new shield effects default
+to on and have separate switches in Settings.
+
+### From 1.x or Ship Monitor
 
 Close the old app before enabling speech in v2, otherwise both may announce.
 Extract v2 into a **new folder**, not over your working v1 installation. Keep
@@ -51,8 +59,8 @@ checkout before the first normal launch.
 New installations enable callouts by default; imported enabled/disabled voice
 preferences are preserved. Bella (`af_bella`) is the default voice. Demo mode
 never speaks automatic combat warnings. The old HUD overlay, tray controls,
-Piper/SAPI backends and interactive voice picker remain available in **v1**, not
-in this first 3D release. Legacy source is retained in `legacy/` and Git history.
+Piper/SAPI backends and interactive voice picker remain available in **v1**.
+Legacy source is retained in `legacy/` and Git history.
 Reverting means closing v2 and reopening the preserved v1 shortcut/folder; v2
 does not change v1 settings.
 
@@ -76,6 +84,21 @@ while the game is unfocused. Pin it with the top-right pin button if desired.
   ship override.
 - Drag the ship to orbit, scroll to zoom, toggle auto-rotation/wireframe, or
   reset the camera. The model's orientation is decorative, not flight attitude.
+- **Recharge ETA** in Shield Integrity estimates time to 100% at the recent
+  rate. After at least two seconds of sustained gains, the display shows
+  approximately `mm:ss` (or `h:mm:ss`). Damage, a pause, loss of telemetry,
+  a ship change or a change in capacity clears the estimate. A broken shield
+  can have positive MJ; its rebuild rate isn't used to predict time to full.
+- **Settings → Shield transitions** controls the red, fragmenting collapse
+  and blue sweep when protection returns. It is independent of damage ripples.
+  Windows reduced motion suppresses both. In **Demo flight**, look for collapse
+  at 31 seconds, restoration just after 37 seconds and the ETA around 40 seconds.
+- **Shield damage ripples** add soft waves across the shield when
+  its net strength drops. Larger drops make stronger waves, not one flash per
+  bullet. The effect is global—not an impact-location or shot-direction display.
+  **Settings → Shield damage ripples** switches it off; Windows reduced-motion
+  suppresses it automatically. Recharge, reconnects, swaps and offline/stale
+  shields do not invent impacts. There is no added sound or camera shake.
 - **Travel effects follow your flight automatically**: cyan streaming trails
   in supercruise, a blue-violet tunnel in hyperspace, and restrained rings while
   the FSD is charging. They surround the ship without changing its materials or
@@ -94,6 +117,10 @@ while the game is unfocused. Pin it with the top-right pin button if desired.
 - Shield percentage, current/max MJ and hull integrity use the copied reader.
   Fuel, distributor pips and configuration flags use official Status.json;
   ship identity and location come from official journals.
+- The last 60 seconds of shield and hull readings share a graph: solid teal for
+  shields, dashed amber for hull. Missing readings appear as gaps. Event times
+  include seconds. Overheating and danger alerts appear independently above the
+  ship. Both are visible together around seconds 24–29 of Demo flight.
 - **Settings → Voice callouts** enables or mutes offline speech. **Test voice**
   plays an explicit sample only after the voice engine is ready. Do not run
   another Callout/Ship Monitor instance with speech enabled at the same time.
@@ -170,7 +197,7 @@ To build the portable release after installing UI dependencies into `lib/`:
 
 ```powershell
 py -3.12 -m pip install --target lib -r requirements.txt
-py -3.12 -B tools/package_release.py --voice-assets C:\path\to\tts
+py -3.12 -B tools/package_release.py --voice-assets C:\path\to\tts --output dist\v2.1.0
 ```
 
 Packaging uses an explicit source allowlist and creates a per-file SHA-256
@@ -185,6 +212,8 @@ in `artwork/` in the source repository; only compact GLBs are needed in the app.
 node --test tests\ship_models.test.mjs
 node --test tests\ship_assets.test.mjs
 node --test tests\action_queue.test.mjs
+node --test tests\shield_ripples.test.mjs
+node --test tests\shield_transitions.test.mjs
 .\.venv\Scripts\python.exe tools\smoke_ship_models.py
 .\.venv\Scripts\python.exe -B tools\smoke_base_hull.py
 .\.venv\Scripts\python.exe -B tools\smoke_fleet.py
@@ -192,6 +221,8 @@ node --test tests\action_queue.test.mjs
 .\.venv\Scripts\python.exe -B tools\smoke_launcher.py
 .\.venv\Scripts\python.exe -B tools\smoke_travel.py
 .\.venv\Scripts\python.exe -B tools\smoke_status.py
+.\.venv\Scripts\python.exe -B tools\smoke_shield_ripples.py
+.\.venv\Scripts\python.exe -B tools\smoke_shield_cycle.py
 node --test tests\travel_effects.test.mjs
 .\.venv\Scripts\python.exe app.py --demo
 .\.venv\Scripts\python.exe app.py --browser --demo --data-dir runtime\demo

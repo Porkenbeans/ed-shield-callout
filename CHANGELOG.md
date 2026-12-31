@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.0 — 2026-12-31
+
+- Shield Integrity shows an estimate to full based on sustained, recent increases
+  in the active shield's percentage. Interruptions clear the estimate.
+- The shield surface contracts and fragments on collapse, then reforms in a
+  blue wave on restoration. Rebuild progress while offline is distinct from
+  restored protection. No ship materials or audio are changed by these effects.
+- Added a separate **Shield transitions** setting, on by default. The animations
+  respect reduced motion, lost telemetry, ship changes and window visibility.
+
+- Added a 60-second combined shield and hull history with gaps for missing data,
+  independent overheating and danger alerts, and event times down to the second.
+- Added soft, mirrored shield-envelope ripples on detected net shield loss.
+  Larger drops create stronger, bounded waves; continuous fire is rate-limited.
+  The effect reuses the existing shield mesh, with no new geometry/draw calls,
+  no sound, camera shake, random impact point or claim of shot-direction data.
+- Added **Settings → Shield damage ripples**, enabled by default. Windows
+  reduced-motion suppresses the waves. Stale/offline shields, reconnects, hidden
+  pages, model/session changes and shield-capacity changes reset the effect.
+- New headless SwiftShader tests exercise the shader and all six hulls without
+  opening app windows, attaching to the game, playing audio or using the game GPU.
+
 ## 2.0.0 — 2026-12-29
 
 The Ship Monitor prototype becomes the main **ED Shield Callout** application

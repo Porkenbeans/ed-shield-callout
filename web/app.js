@@ -13,6 +13,9 @@ let toastTimer;
 const format = (value, places = 1) => Number.isFinite(value)
   ? value.toLocaleString(undefined, { minimumFractionDigits: places, maximumFractionDigits: places }) : '—';
 const compact = value => Number.isFinite(value) ? value.toLocaleString(undefined, { maximumFractionDigits: 0 }) : '—';
+const eventClock = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
 
 function toast(text, error = false) {
   clearTimeout(toastTimer);
@@ -36,6 +39,23 @@ function setText(id, value) { $(id).textContent = value; }
 function setPressed(id, value) { $(id).setAttribute('aria-pressed', String(value)); }
 function setSwitch(id, value) { $(id).setAttribute('aria-checked', String(value)); }
 
+function renderRecharge(next, shield, offline) {
+  const seconds = next.shield_eta_s;
+  const full = shield >= 99.95;
+  const timing = shield !== null && !offline && !full && Number.isFinite(seconds) && seconds > 0;
+  const eta = $('recharge-eta');
+  eta.classList.toggle('timing', timing);
+  let text = '—';
+  if (timing) {
+    const hours = Math.floor(seconds / 3600);
+    const pair = n => String(n).padStart(2, '0');
+    text = `≈ ${hours ? hours + ':' : ''}${pair(Math.floor(seconds / 60) % 60)}:${pair(seconds % 60)}`;
+  } else if (shield !== null) {
+    text = offline ? 'Offline' : full ? 'Full' : next.shield_recharging ? 'Measuring…' : 'Paused';
+  }
+  if (eta.textContent !== text) eta.textContent = text;
+}
+
 function renderModelDetails(next) {
   const profile = resolveShipProfile(next.ship.code);
   const description = describeShipModel(profile, viewer?.modelStatus);
@@ -54,15 +74,31 @@ for (const [code, profile] of Object.entries(SHIP_PROFILES).sort((a, b) => a[1].
   $('demo-ship').append(new Option(`${profile.name}${baseShipAsset(code) ? ' · base hull' : ''}`, code));
 }
 
+function renderTrace(samples, key, line, area) {
+  // Missing readings and telemetry outages should leave a gap in the graph.
+  const runs = [];
+  let previous = null;
+  for (const sample of samples) {
+    if (!Number.isFinite(sample[key])) { previous = null; continue; }
+    if (!previous || sample.time - previous.time >= 1.5) runs.push([]);
+    runs.at(-1).push([sample.x, (54 - sample[key] * 0.5).toFixed(1)]);
+    previous = sample;
+  }
+  const paths = runs.map(points => `M${points.join(' L')}${points.length === 1 ? 'h-1' : ''}`);
+  line.setAttribute('d', paths.join(' '));
+  if (area) {
+    area.setAttribute('d', runs.map((points, i) =>
+      `${paths[i]} L${points.at(-1)[0]},56 L${points[0][0]},56 Z`).join(' '));
+  }
+}
+
 function renderHistory(history) {
-  if (!history.length) { $('history-line').removeAttribute('d'); $('history-area').removeAttribute('d'); return; }
-  const now = history[history.length - 1].time;
-  const points = history.map(sample => [Math.max(0, 300 - (now - sample.time) / 60 * 300), 54 - sample.shield / 100 * 50]);
-  if (points.length === 1) points.unshift([points[0][0] - 1, points[0][1]]);
-  const path = points.map(([x, y], index) => `${index ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-  $('history-line').setAttribute('d', path);
-  $('history-area').setAttribute('d', `${path} L${points.at(-1)[0]},56 L${points[0][0]},56 Z`);
-  setText('history-caption', `${Math.min(60, Math.round(now - history[0].time))}s of samples`);
+  const end = history.at(-1)?.time;
+  const samples = history.filter(sample => end - sample.time <= 60)
+    .map(sample => ({ ...sample, x: (300 - (end - sample.time) * 5).toFixed(1) }));
+  renderTrace(samples, 'shield', $('history-line'), $('history-area'));
+  renderTrace(samples, 'hull', $('history-hull'));
+  setText('history-caption', samples.length ? `${Math.round(end - samples[0].time)}s of samples` : 'Waiting for samples');
 }
 
 function eventElement(event) {
@@ -70,7 +106,7 @@ function eventElement(event) {
   const dot = document.createElement('span'); dot.className = 'event-dot';
   const time = document.createElement('time');
   const date = new Date(event.time * 1000); time.dateTime = date.toISOString();
-  time.textContent = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  time.textContent = eventClock.format(date);
   const text = document.createElement('p'); text.textContent = event.text;
   row.append(dot, time, text); return row;
 }
@@ -96,8 +132,8 @@ function render(next) {
   const shield = valid ? next.shield_pct : null;
   const hull = valid ? next.hull_pct : null;
   const isDemo = next.requested_mode === 'demo';
-  const critical = Number.isFinite(shield) && shield <= 25;
-  const offline = Number.isFinite(shield) && shield <= 0.05;
+  const offline = valid && (next.shield_online === false || shield <= 0.05);
+  const critical = valid && (offline || shield <= 25);
   const demoBadge = next.mode === 'demo' ? 'DEMO FLIGHT' : next.mode === 'live' ? 'LIVE TELEMETRY'
     : next.mode === 'stale' ? 'SIGNAL LOST' : next.mode === 'unsupported' ? 'UNSUPPORTED BUILD'
     : next.mode === 'error' ? 'READER UNAVAILABLE' : 'STANDING BY';
@@ -119,6 +155,8 @@ function render(next) {
   const travelSource = next.travel?.source === 'demo' ? 'SIMULATED FLIGHT' : 'OFFICIAL FLIGHT STATE';
   if ($('travel-source').textContent !== travelSource) setText('travel-source', travelSource);
   const flags = valid ? next.flags : null;
+  $('overheating-alert').toggleAttribute('hidden', flags?.overheating !== true);
+  $('danger-alert').toggleAttribute('hidden', flags?.danger !== true);
   const vesselStatus = !valid ? 'STANDING BY' : offline ? 'SHIELDS OFFLINE' : flags?.docked ? 'DOCKED'
     : flags?.landed ? 'LANDED' : critical ? 'SHIELD WARNING' : travelLabel || 'SYSTEMS MONITORING';
   setText('vessel-status', vesselStatus); $('vessel-status').classList.toggle('danger', critical);
@@ -126,6 +164,7 @@ function render(next) {
   $('model-shield').replaceChildren(document.createTextNode(format(shield)), Object.assign(document.createElement('small'), { textContent: '%' }));
   $('model-hull').replaceChildren(document.createTextNode(format(hull)), Object.assign(document.createElement('small'), { textContent: '%' }));
   setText('shield-mj', compact(valid ? next.shield_mj : null)); setText('shield-max', compact(valid ? next.shield_max_mj : null));
+  renderRecharge(next, shield, offline);
   setText('shield-status', !Number.isFinite(shield) ? 'WAITING' : offline ? 'OFFLINE' : critical ? 'CRITICAL' : 'ONLINE');
   $('shield-status').classList.toggle('warning', critical);
   document.querySelector('.shield-card').classList.toggle('critical', critical);
@@ -173,6 +212,8 @@ function render(next) {
   if (!next.native_window) $('pin-button').title = 'Available in the desktop window';
   setSwitch('voice-toggle', next.speech.enabled);
   setSwitch('travel-toggle', next.travel_effects !== false);
+  setSwitch('ripple-toggle', next.shield_ripples !== false);
+  setSwitch('transition-toggle', next.shield_transitions !== false);
   $('voice-toggle').disabled = !next.speech.available;
   const voiceStatus = !next.speech.available ? 'Voice assets not found; see README.' : next.speech.error
     || (next.speech.status === 'starting' ? 'Loading voice…' : next.speech.enabled ? `Voice ready${isDemo ? ' · automatic speech muted in demo' : ''}` : 'Voice is off · enable it here for live shield and hull callouts');
@@ -223,6 +264,8 @@ $('pin-button').addEventListener('click', () => action('topmost', !state?.always
 $('topmost-toggle').addEventListener('click', () => action('topmost', !state?.always_on_top));
 $('voice-toggle').addEventListener('click', () => action('voice', !state?.speech.enabled));
 $('travel-toggle').addEventListener('click', () => action('travel_effects', state?.travel_effects === false));
+$('ripple-toggle').addEventListener('click', () => action('shield_ripples', state?.shield_ripples === false));
+$('transition-toggle').addEventListener('click', () => action('shield_transitions', state?.shield_transitions === false));
 $('test-voice').addEventListener('click', () => action('test_voice'));
 $('settings-button').addEventListener('click', () => $('settings-dialog').showModal());
 $('close-settings').addEventListener('click', () => $('settings-dialog').close());

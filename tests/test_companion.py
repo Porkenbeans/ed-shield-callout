@@ -476,3 +476,40 @@ def test_ship_changes_reach_ui_while_game_reader_is_not_attached(monkeypatch, tm
         wait_until(lambda: monitor.snapshot()["ship"]["code"] == "federation_corvette")
     finally:
         monitor.close()
+
+
+def test_shield_ripple_epoch_changes_on_entity_or_connection_rebaseline_not_each_sample():
+    monitor = TelemetryController(SilentSpeech())
+    metadata = ShipMetadata()
+
+    def publish(ratio, entity=10):
+        sample = engine.ShieldSample(ratio, 1, 7000, None, entity, 2, time.monotonic())
+        monitor._publish(sample, metadata, status_details(None, 0), demo=False, generation=0)
+        return monitor.snapshot()["shield_epoch"]
+
+    initial = publish(.9)
+    assert publish(.8) == initial
+    swapped = publish(.3, entity=11)
+    assert swapped > initial
+    monitor._waiting("stale", "fixture gap", 0, metadata)
+    assert publish(.2, entity=11) > swapped
+
+
+def test_shield_ripple_setting_is_boolean_persistent_and_independent_of_speech(monkeypatch, tmp_path):
+    from app import Application
+    from ship_monitor.speech import SpeechService
+
+    monkeypatch.setattr(SpeechService, "set_enabled", lambda *_: pytest.fail("Ripple toggle changed speech"))
+    app = Application(tmp_path, demo=True, native=False)
+    try:
+        assert app.snapshot()["shield_ripples"] is True
+        for value in (False, True, False):
+            app.action({"action": "shield_ripples", "value": value})
+            assert Settings(tmp_path).values["shield_ripples"] is value
+            assert app.snapshot()["shield_ripples"] is value
+            assert app.snapshot()["speech"]["enabled"] is False
+        for invalid in ("true", 1, None):
+            with pytest.raises(ValueError, match="boolean"):
+                app.action({"action": "shield_ripples", "value": invalid})
+    finally:
+        app.close()

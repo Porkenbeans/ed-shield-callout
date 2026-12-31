@@ -1,3 +1,35 @@
+# 2.1.0 release verification — 2026-12-31
+
+## Release checks
+
+| Check | Result |
+|---|---|
+| Python regression suite | 113 passed |
+| JavaScript rendering and controls suite | 82 passed |
+| Packaged Python application and Windows launcher metadata | 2.1.0 |
+| Extracted ZIP | All 2,847 manifest entries verified before and after testing |
+| Shield recharge | Countdown, pause, damage reset, offline rebuild, full and stale readings passed |
+| Collapse and restoration | Visible red and blue transitions verified with simulated telemetry |
+| Damage ripples | Six detailed hulls passed; no JavaScript errors or external UI requests |
+| Controls | Independent saved toggles and reduced motion passed |
+| Offline voice | Packaged Bella produced a 24 kHz mono WAV with base Python 3.12.10; no playback |
+
+The shield tests ran against a fresh extraction of the release ZIP using a
+headless software renderer. The launchers' version metadata was checked without
+opening a desktop window. Native window behavior and live gameplay were not
+retested for this release. See [TESTING.md](TESTING.md) for the manual checks.
+
+## Download identity
+
+- File: `ED-Shield-Callout-2.1.0.zip`
+- Size: **413,143,412 bytes**
+- SHA-256: `c7aa5ee56b664861988a21206bfded3a43ddcff7389871ad873a3dc0f96f0bea`
+
+Compare `Get-FileHash .\ED-Shield-Callout-2.1.0.zip -Algorithm SHA256` with
+the digest above or the release's `SHA256SUMS.txt` before extracting.
+
+---
+
 # 2.0.0 release verification — 2026-12-29
 
 ## Automated results

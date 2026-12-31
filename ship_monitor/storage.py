@@ -20,6 +20,8 @@ class Settings:
         "voice_assets": "",
         "always_on_top": False,
         "travel_effects": True,
+        "shield_ripples": True,
+        "shield_transitions": True,
         "journal_dir": "",
         "reader_overrides": {},
     }

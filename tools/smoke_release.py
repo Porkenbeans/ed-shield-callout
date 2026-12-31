@@ -71,6 +71,7 @@ def check_voice(bundle, python, output, environment):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--expected-version", default="2.1.0", help="Release or local preview version to verify")
     parser.add_argument("--python", type=Path, default=Path(sys._base_executable))
     parser.add_argument("--output", type=Path, default=ROOT / "runtime/release-test")
     args = parser.parse_args()
@@ -107,7 +108,7 @@ def main():
             time.sleep(.1)
         else:
             raise AssertionError("Packaged native demo did not become responsive")
-        assert state["version"] == "2.0.0" and not state["speech"]["enabled"]
+        assert state["version"] == args.expected_version and not state["speech"]["enabled"]
         assert state["speech"]["available"], "Bundled voice assets not discovered"
         from playwright.sync_api import sync_playwright
 

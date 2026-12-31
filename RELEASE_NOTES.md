@@ -1,73 +1,26 @@
-# ED Shield Callout 2.0.0 — 3D desktop edition
+**[Download ED-Shield-Callout-2.1.0.zip](https://github.com/Porkenbeans/ed-shield-callout/releases/download/v2.1.0/ED-Shield-Callout-2.1.0.zip)** · [SHA-256 checksum](https://github.com/Porkenbeans/ed-shield-callout/releases/download/v2.1.0/SHA256SUMS.txt)
 
-ED Shield Callout now uses the standalone **3D Ship Monitor dashboard** as its
-main interface, in the same repository with the original history preserved.
+## What's new in 2.1.0
 
-## Download and run
+- **Shield recharge ETA:** Shield Integrity now estimates the time to 100% at your recent recharge rate. The countdown appears after at least two seconds of sustained gains. Damage, a pause or lost telemetry clears it. Rebuilding an offline shield is tracked separately from charging an active one.
+- **Shield collapse and restoration:** The shield breaks into red panels as it drops. A blue wave rebuilds the envelope when protection returns.
+- **Damage ripples:** Waves spread across the shield when its strength falls. Larger losses produce stronger waves. The effect represents total shield loss, not a hit direction.
+- **Combat dashboard:** Compare the last 60 seconds of shields and hull integrity on one chart. Gaps indicate missing readings. Overheating and danger warnings appear independently, and event times now include seconds.
 
-Download **ED-Shield-Callout-2.0.0.zip**, extract the **whole folder**, then run
-`ED-Shield-Callout.exe`. The release includes UI libraries and offline
-Kokoro/Bella voice assets. No old installation or pip setup is needed.
+**Shield damage ripples** and **Shield transitions** have separate switches in Settings. Both default to on and respect Windows reduced motion.
 
-**Still required:** 64-bit Windows 10/11, **Python 3.12 x64**, and Microsoft's
-Edge **WebView2 Runtime**. Python and WebView2 are not bundled; this is not a
-frozen, single-file EXE. Blender is not required to use the application.
+### Try it in Demo flight
 
-`SHA256SUMS.txt` verifies the download; `MANIFEST.sha256.json` inside the bundle
-lists the application/dependency files. GitHub's automatic source ZIP does not
-include the large voice assets or preinstalled UI libraries.
+Watch the shield collapse at **0:31** and reform just after **0:37**. The recharge estimate appears around **0:40** and reaches full charge at **1:00**. Demo flight uses simulated readings and mutes automatic callouts.
 
-## What's new
+### Install or upgrade
 
-- A resizable, pinnable 3D desktop window with live shield/hull percentages,
-  shield MJ and history, fuel, distributor pips, configuration and recent events.
-- Automatic ship selection from official journals; orbit/zoom, wireframe and
-  auto-rotation controls; explicit demo previews with no automatic combat speech.
-- **Six public work-in-progress Blender base hulls:** Federal Corvette, Python,
-  Krait Mk II, Anaconda, Imperial Cutter and Cobra Mk III. Editable `.blend`
-  sources and authoring scripts are in `artwork/` in the source repository.
-- **35 additional stylized selections**, clearly labelled fallbacks, and an
-  explicit generic model for unknown ship identities. Models will improve over
-  time; they are not extracted or certified game-exact meshes.
-- Decorative supercruise, hyperspace and charging effects from official flight
-  state, with an off switch and reduced-motion support.
-- Backed-up one-time migration of supported v1/Ship Monitor preferences.
+Requires **Windows 10/11 x64, Python 3.12 x64 and Microsoft Edge WebView2 Runtime**. The release ZIP includes the UI libraries, six detailed ship prototypes and offline Kokoro/Bella voice assets. GitHub's automatic source archives omit the bundled dependencies.
 
-## Upgrading and rollback
+1. Close the previous app to avoid duplicate voice callouts.
+2. Extract the **entire release ZIP** into a new folder. Keep your old folder for rollback.
+3. Run `ED-Shield-Callout.exe`. Existing v2 preferences carry over. Optionally run `create_shortcut.ps1` to update the desktop shortcut.
 
-1. **Close v1 and the old Ship Monitor** before running v2 with voice enabled.
-2. Extract into a new folder. Keep your working v1 folder and shortcut intact
-   until you are happy with the replacement.
-3. On first normal launch, supported legacy settings and prototype preferences
-   are copied into `%LOCALAPPDATA%\EDShieldCallout`. Originals remain unchanged;
-   exact settings backups and an import report are kept there. Existing v2
-   settings are never overwritten. See the README for custom installation paths.
-4. The shortcut creator backs up an existing ED Shield Callout shortcut before
-   switching it to v2. To roll back, close v2 and open the preserved v1 shortcut.
+[Upgrade guide for v1 and Ship Monitor](https://github.com/Porkenbeans/ed-shield-callout/blob/v2.1.0/README.md#upgrading) · [Verification](https://github.com/Porkenbeans/ed-shield-callout/blob/v2.1.0/VERIFICATION.md) · [Full changelog](https://github.com/Porkenbeans/ed-shield-callout/compare/v2.0.0...v2.1.0)
 
-Bella remains the default; imported voice enabled/disabled choices are
-preserved. Fresh normal installs enable speech. Do not enable speech in both
-applications at once.
-
-## Verification and known limits
-
-- **100 Python tests and 70 JavaScript tests passed**, including migration,
-  dependency-data packaging, all supported ship profiles, travel and lifecycle.
-- Native Windows tests cover the actual topmost flag and continued control/
-  telemetry responsiveness after pinning. Offline browser tests cover all six
-  detailed hulls, missing-asset recovery and travel/status behavior.
-- The portable release is tested with base Python rather than a development
-  venv, including its native window, local assets and offline Bella synthesis.
-  Voice-test WAVs are not played automatically.
-- The verified v1.5.7 reader is retained unmodified. Unknown executable builds
-  fail closed. There is no injection, game-memory write or game control.
-- Legacy overlay/tray controls, Piper/SAPI backends and the interactive voice
-  picker have not been ported. Their source is preserved under `legacy/` and
-  the `legacy-v1.5.7` tag; older GitHub release assets are retained.
-- Flight attitude and directional damage are not available. Ship rotation and
-  travel visuals are decorative. Real gameplay, long-session behavior and model
-  fidelity still need manual review; offline checks do not certify them.
-
-Elite Dangerous and its ship designs/names belong to Frontier Developments.
-This fan project is not affiliated with or endorsed by Frontier. Publishing
-these newly authored prototypes does not grant rights in Frontier's designs.
+The existing read-only reader is unchanged. Unknown game builds fail closed. This fan project is not affiliated with or endorsed by Frontier Developments.

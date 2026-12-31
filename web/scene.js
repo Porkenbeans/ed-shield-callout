@@ -3,6 +3,8 @@ import * as THREE from './vendor/three.module.min.js';
 import { createShipModel, disposeObject, resolveShipProfile } from './ship-models.js';
 import { baseShipAsset, loadBaseShip } from './ship-assets.js';
 import { TravelEffects, travelMode } from './travel-effects.js';
+import { ShieldRipples, SHIELD_RIPPLE_GLSL } from './shield-ripples.js';
+import { ShieldTransitions, SHIELD_TRANSITION_GLSL } from './shield-transitions.js';
 
 const CYAN = new THREE.Color('#74e4d3');
 const RED = new THREE.Color('#ff7d70');
@@ -26,15 +28,21 @@ function ellipse(rx, rz, y, start = 0, end = Math.PI * 2, color = 0x497a7d, opac
   return line(points, color, opacity, dashed);
 }
 
-function createShield() {
+function createShield(ripples) {
   const group = new THREE.Group();
   const material = new THREE.ShaderMaterial({
-    uniforms: { uColor: { value: CYAN.clone() }, uStrength: { value: 0.8 } },
-    vertexShader: `varying vec3 vNormal; varying vec3 vView;
-      void main(){ vec4 pos=modelViewMatrix*vec4(position,1.0); vNormal=normalize(normalMatrix*normal); vView=-pos.xyz; gl_Position=projectionMatrix*pos; }`,
-    fragmentShader: `uniform vec3 uColor; uniform float uStrength; varying vec3 vNormal; varying vec3 vView;
+    uniforms: { uColor: { value: CYAN.clone() }, uStrength: { value: 0 },
+      uShieldCycle: { value: new THREE.Vector2() }, ...ripples.uniforms },
+    vertexShader: `varying vec3 vNormal; varying vec3 vView; varying vec3 vShieldPosition; varying vec2 vShieldUV;
+      void main(){ vec4 pos=modelViewMatrix*vec4(position,1.0); vShieldPosition=position;
+      vShieldUV=uv; vNormal=normalize(normalMatrix*normal); vView=-pos.xyz; gl_Position=projectionMatrix*pos; }`,
+    fragmentShader: `uniform vec3 uColor; uniform float uStrength;
+      varying vec3 vNormal; varying vec3 vView; varying vec3 vShieldPosition; varying vec2 vShieldUV;
+      ${SHIELD_RIPPLE_GLSL}
+      ${SHIELD_TRANSITION_GLSL}
       void main(){float edge=pow(1.0-abs(dot(normalize(vNormal),normalize(vView))),3.1);
-      gl_FragColor=vec4(uColor,(0.006+edge*0.115)*uStrength);}`,
+      float ripple=shieldRipple(vShieldPosition)*(0.5+uStrength*0.5);
+      gl_FragColor=shieldTransition(vec4(uColor,(0.006+edge*0.115)*uStrength+ripple),vShieldUV,edge);}`,
     transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
   });
   const bubble = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), material);
@@ -54,7 +62,7 @@ function createShield() {
     arcs.add(line(points, 0x75c4bb, 0.19, true));
   }
   group.add(arcs);
-  return { group, bubble, arcs, material };
+  return { group, bubble, baseScale: bubble.scale.clone(), arcs, material };
 }
 
 export class ShipScene {
@@ -91,15 +99,24 @@ export class ShipScene {
     this.modelSwitches = 0;
     this.telemetryUpdates = 0;
     this.scene.add(this.ship);
-    this.shield = createShield(); this.scene.add(this.shield.group);
+    this.ripples = new ShieldRipples({ reducedMotion: this.reducedMotion });
+    this.transitions = new ShieldTransitions();
+    this.shieldOnline = false;
+    this.shield = createShield(this.ripples); this.scene.add(this.shield.group);
     this.travel = new TravelEffects({ reducedMotion: this.reducedMotion });
     this.scene.add(this.travel.group);
     this.motionChanged = event => {
       this.reducedMotion = event.matches;
       this.travel.reducedMotion = event.matches;
+      this.ripples.setReducedMotion(event.matches);
+      this.transitions.reset(); this.applyEnvelope();
       if (event.matches) this.setAutoRotate(false);
     };
     this.motionQuery.addEventListener('change', this.motionChanged);
+    this.visibilityChanged = () => {
+      this.ripples.reset(); this.transitions.reset(); this.applyEnvelope(); this.lastFrame = 0;
+    };
+    document.addEventListener('visibilitychange', this.visibilityChanged);
     this.floor = new THREE.Group();
     for (let i = 1; i <= 6; i++) this.floor.add(ellipse(i * 0.76, i * 0.76, -1.52, 0, Math.PI * 2, 0x466c76, i === 5 ? 0.32 : 0.12, i === 6));
     for (let i = 0; i < 48; i++) {
@@ -190,6 +207,8 @@ export class ShipScene {
     const profile = resolveShipProfile(code);
     if (this.disposed || this.requestedShipCode === profile.code) return;
     this.requestedShipCode = profile.code;
+    this.ripples.reset();
+    this.transitions.reset();
     const generation = ++this.selectionGeneration;
     this.assetRequest?.abort();
     this.assetRequest = null;
@@ -215,20 +234,37 @@ export class ShipScene {
     });
   }
 
+  applyEnvelope() {
+    const { kind, progress: t } = this.transitions;
+    const { bubble, baseScale, arcs, material } = this.shield;
+    const collapsing = kind === 'collapse', restoring = kind === 'restore';
+    const color = !this.valid ? GREY : !this.shieldOnline || this.health <= 0.25 ? RED : CYAN;
+    material.uniforms.uShieldCycle.value.set(collapsing ? -1 : restoring ? 1 : 0, t);
+    material.uniforms.uColor.value.copy(color);
+    material.uniforms.uStrength.value = this.shieldOnline ? this.health : 0;
+    bubble.visible = this.shieldOnline || collapsing;
+    // Leave the per-ship group fit intact. Only the energy surface contracts.
+    const scale = collapsing ? 1 - 0.26 * t * t : restoring ? 1 - 0.24 * (1 - t) ** 3 : 1;
+    bubble.scale.copy(baseScale).multiplyScalar(scale);
+    const opacity = !this.valid ? 0.045 : this.shieldOnline ? 0.1 + this.health * 0.3 : 0;
+    arcs.children.forEach((arc, index) => {
+      const fade = restoring ? THREE.MathUtils.smoothstep(t, index === 1 ? 0.15 : 0.35, 0.9) : 1;
+      arc.material.color.copy(color);
+      arc.material.opacity = (collapsing ? 0.17 * (1 - t) ** 3 : opacity * fade) * (index === 1 ? 1 : 0.48);
+    });
+  }
+
   update(state) {
+    if (this.disposed) return;
     this.telemetryUpdates++;
     this.setShip(state.ship?.code);
     this.travel.setState(travelMode(state), state.travel_effects !== false);
     this.valid = ['live', 'demo'].includes(state.mode) && Number.isFinite(state.shield_pct);
     this.health = this.valid ? state.shield_pct / 100 : 0;
-    const color = !this.valid ? GREY : this.health <= 0.25 ? RED : CYAN;
-    this.shield.material.uniforms.uColor.value.copy(color);
-    this.shield.material.uniforms.uStrength.value = this.health;
-    this.shield.bubble.visible = this.valid && this.health > 0.005;
-    this.shield.arcs.children.forEach((arc, index) => {
-      arc.material.color.copy(color);
-      arc.material.opacity = this.valid && this.health > 0 ? (0.1 + this.health * 0.3) * (index === 1 ? 1 : 0.48) : 0.045;
-    });
+    this.shieldOnline = this.valid && (state.shield_online ?? (state.shields_up !== false && state.shield_pct > 0.05));
+    this.ripples.observe(state, this.shieldOnline && state.shield_ripples !== false && !document.hidden);
+    this.transitions.observe(state, state.shield_transitions !== false && !this.reducedMotion && !document.hidden);
+    this.applyEnvelope();
     const hullDamage = this.valid && Number.isFinite(state.hull_pct) ? 1 - state.hull_pct / 100 : 0;
     // The base-hull path remains opaque and keeps its authored materials.
     // Telemetry changes the shield, not an invented paint/wear/damage state.
@@ -248,6 +284,11 @@ export class ShipScene {
     this.ship.position.y = this.reducedMotion ? 0 : Math.sin(this.elapsed * 0.8) * 0.055;
     this.travel.group.position.y = this.ship.position.y;
     this.travel.step(dt);
+    this.ripples.step();
+    if (this.transitions.kind) {
+      this.transitions.step();
+      this.applyEnvelope();
+    }
     const distance = this.distance * Math.max(1, 1.4 / this.camera.aspect);
     this.camera.position.set(Math.sin(this.yaw) * Math.cos(this.elevation) * distance,
       Math.sin(this.elevation) * distance, -Math.cos(this.yaw) * Math.cos(this.elevation) * distance);
@@ -271,7 +312,9 @@ export class ShipScene {
       modelSwitches: this.modelSwitches, dimensions: this.ship.userData.dimensions,
       geometries: this.renderer.info.memory.geometries, textures: this.renderer.info.memory.textures,
       telemetryUpdates: this.telemetryUpdates, camera: [this.yaw, this.elevation, this.distance],
-      ...this.travel.diagnostics() };
+      shieldOnline: this.shieldOnline, shieldTransition: this.transitions.kind,
+      shieldTransitionProgress: this.transitions.progress, shieldVisible: this.shield.bubble.visible,
+      ...this.travel.diagnostics(), ...this.ripples.diagnostics() };
   }
 
   dispose() {
@@ -279,7 +322,10 @@ export class ShipScene {
     this.assetRequest?.abort(); this.assetRequest = null;
     this.renderer.setAnimationLoop(null); this.resizeObserver.disconnect();
     this.motionQuery.removeEventListener('change', this.motionChanged);
+    document.removeEventListener('visibilitychange', this.visibilityChanged);
     this.travel.dispose();
+    this.ripples.dispose();
+    this.transitions.reset();
     disposeObject(this.scene);
     this.renderer.dispose();
   }

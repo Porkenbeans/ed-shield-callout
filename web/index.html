@@ -28,6 +28,8 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 3-8h5"/></symbol>
+    <symbol id="i-heat" viewBox="0 0 24 24"><path d="M6 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0ZM9 9v9M16 6h4m-4 4h3m-3 4h4"/><circle cx="9" cy="18" r="1"/></symbol>
+    <symbol id="i-danger" viewBox="0 0 24 24"><path d="M10.3 4a2 2 0 0 1 3.4 0l8.1 14a2 2 0 0 1-1.7 3H3.9a2 2 0 0 1-1.7-3ZM12 9v5m0 3v.25"/></symbol>
   </defs></svg>
 
   <header class="app-header">
@@ -61,7 +63,16 @@
     <section id="overview-page" class="dashboard">
       <section class="vessel-panel panel">
         <div class="panel-corner corner-tl"></div><div class="panel-corner corner-br"></div>
-        <div class="vessel-heading"><div><div class="eyebrow">VESSEL VISUALIZATION <span class="slash">/</span> <span id="ship-ident">—</span></div><h2 id="ship-name">Your vessel</h2><p><span id="ship-type">Awaiting ship identity</span><span class="model-label" id="model-label">AWAITING SHIP TYPE</span></p></div><span class="tag" id="vessel-status">STANDING BY</span></div>
+        <div class="vessel-heading">
+          <div><div class="eyebrow">VESSEL VISUALIZATION <span class="slash">/</span> <span id="ship-ident">—</span></div><h2 id="ship-name">Your vessel</h2><p><span id="ship-type">Awaiting ship identity</span><span class="model-label" id="model-label">AWAITING SHIP TYPE</span></p></div>
+          <div class="vessel-indicators">
+            <span class="tag" id="vessel-status">STANDING BY</span>
+            <div class="vessel-alerts" role="alert" aria-atomic="true">
+              <span id="overheating-alert" hidden><svg aria-hidden="true"><use href="#i-heat"/></svg>OVERHEATING</span>
+              <span id="danger-alert" hidden><svg aria-hidden="true"><use href="#i-danger"/></svg>IN DANGER</span>
+            </div>
+          </div>
+        </div>
         <div id="ship-stage" aria-label="Interactive 3D visualization of a stylized spacecraft">
           <div class="stage-vignette"></div>
           <div class="travel-indicator" id="travel-indicator" role="status" hidden><span class="travel-orbit" aria-hidden="true"></span><span><strong id="travel-label"></strong><small id="travel-source">OFFICIAL FLIGHT STATE</small></span></div>
@@ -83,6 +94,10 @@
           <div class="segment-meter" id="shield-meter" role="meter" aria-label="Shield integrity" aria-valuemin="0" aria-valuemax="100"></div>
           <div class="meter-scale"><span>0</span><span>25</span><span>50</span><span>75</span><span>100%</span></div>
           <div class="mj-reading"><span>Shield strength</span><strong><span id="shield-mj">—</span><small> / <span id="shield-max">—</span> MJ</small></strong></div>
+          <div class="recharge-row" title="Estimated time to 100% at the recent recharge rate. Pauses when shields stop gaining strength.">
+            <span>Recharge ETA <small>to 100%</small></span>
+            <strong id="recharge-eta">—</strong>
+          </div>
           <div class="shield-note" id="shield-note"><span class="tiny-dot"></span><span>Awaiting a valid reading</span></div>
         </section>
         <section class="panel hull-card">
@@ -92,9 +107,17 @@
           <p class="card-footnote">Overall hull health · no directional damage data</p>
         </section>
         <section class="panel history-card">
-          <div class="card-heading"><span class="section-label"><svg><use href="#i-wave"/></svg>SHIELD HISTORY</span><span class="muted mono">60 SEC</span></div>
-          <div class="chart"><div class="chart-grid"></div><svg viewBox="0 0 300 56" preserveAspectRatio="none" aria-label="Recent shield percentage history"><defs><linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#6ae4d5" stop-opacity=".2"/><stop offset="100%" stop-color="#6ae4d5" stop-opacity="0"/></linearGradient></defs><path id="history-area" fill="url(#chart-fill)"/><path id="history-line" fill="none" stroke="#71e8d8" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>
-          <div class="history-legend"><span><i></i>Shields</span><span id="history-caption">Waiting for samples</span></div>
+          <div class="card-heading"><span class="section-label"><svg><use href="#i-wave"/></svg>SHIELD &amp; HULL HISTORY</span><span class="muted mono">60 SEC</span></div>
+          <div class="chart">
+            <div class="chart-grid"></div>
+            <svg viewBox="0 0 300 56" preserveAspectRatio="none" role="img" aria-label="Shield and hull integrity, 0 to 100 percent over the last 60 seconds">
+              <defs><linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#6ae4d5" stop-opacity=".2"/><stop offset="100%" stop-color="#6ae4d5" stop-opacity="0"/></linearGradient></defs>
+              <path id="history-area" fill="url(#chart-fill)" stroke="none"/>
+              <path id="history-line" fill="none" stroke="var(--accent)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+              <path id="history-hull" fill="none" stroke="var(--amber)" stroke-width="1.8" stroke-dasharray="5 5" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+          <div class="history-legend"><span><i></i>Shields</span><span><i></i>Hull</span><span id="history-caption">Waiting for samples</span></div>
         </section>
       </aside>
 
@@ -112,7 +135,17 @@
     <footer class="app-footer"><span><span class="tiny-dot"></span>READ-ONLY TELEMETRY<span class="footer-separator">/</span>No game control or injection</span><span class="system-location"><svg><use href="#i-location"/></svg><span id="system-name">Awaiting location</span><span class="middle-dot">·</span><span id="location-name">—</span></span><span class="mono" id="sample-info">NO SHIP DATA</span></footer>
   </main>
 
-  <dialog id="settings-dialog"><div class="dialog-heading"><div><div class="eyebrow">MAKE IT YOURS</div><h2>Callout settings</h2></div><button id="close-settings" class="icon-button" aria-label="Close settings"><svg><use href="#i-close"/></svg></button></div><div class="setting-row"><div><h3>Voice callouts</h3><p>Speak live shield and hull warnings. Do not run the legacy app with speech enabled at the same time.</p></div><button id="voice-toggle" class="switch" role="switch" aria-checked="false" aria-label="Voice callouts"><span></span></button></div><div class="voice-detail"><span id="voice-status">Loading voice preference</span><button id="test-voice" class="small-button" disabled><svg><use href="#i-volume"/></svg>Test voice</button></div><div class="setting-row"><div><h3>Travel effects</h3><p>Flowing trails in supercruise and a hyperspace tunnel. Uses a still, subtle effect when reduced motion is preferred.</p></div><button id="travel-toggle" class="switch" role="switch" aria-checked="true" aria-label="Travel effects"><span></span></button></div><div class="setting-row"><div><h3>Keep on top</h3><p>Keep the 3D window above other desktop windows.</p></div><button id="topmost-toggle" class="switch" role="switch" aria-checked="false" aria-label="Keep on top"><span></span></button></div><div class="settings-note"><svg><use href="#i-check"/></svg><p>Settings and caches are stored in <code>%LOCALAPPDATA%\EDShieldCallout</code>. Six ships have Blender-authored base-hull prototypes; 35 selections remain stylized. The ship models are works in progress, not certified game-exact meshes.</p></div><div class="dialog-about"><span>ED Shield Callout <span id="app-version">2.0.0</span></span><span>3D desktop edition · GPL-3.0-or-later code</span></div></dialog>
+  <dialog id="settings-dialog">
+    <div class="dialog-heading"><div><div class="eyebrow">MAKE IT YOURS</div><h2>Callout settings</h2></div><button id="close-settings" class="icon-button" aria-label="Close settings"><svg><use href="#i-close"/></svg></button></div>
+    <div class="setting-row"><div><h3>Voice callouts</h3><p>Speak live shield and hull warnings. Do not run the legacy app with speech enabled at the same time.</p></div><button id="voice-toggle" class="switch" role="switch" aria-checked="false" aria-label="Voice callouts"><span></span></button></div>
+    <div class="voice-detail"><span id="voice-status">Loading voice preference</span><button id="test-voice" class="small-button" disabled><svg><use href="#i-volume"/></svg>Test voice</button></div>
+    <div class="setting-row"><div><h3>Shield damage ripples</h3><p>Soft waves across the shield when its strength drops. Global feedback, not hit locations or shot direction. Disabled with reduced motion.</p></div><button id="ripple-toggle" class="switch" role="switch" aria-checked="true" aria-label="Shield damage ripples"><span></span></button></div>
+    <div class="setting-row"><div><h3>Shield transitions</h3><p>The shield breaks apart when it drops and reforms in a blue wave when it comes back online. Disabled with reduced motion.</p></div><button id="transition-toggle" class="switch" role="switch" aria-checked="true" aria-label="Shield transitions"><span></span></button></div>
+    <div class="setting-row"><div><h3>Travel effects</h3><p>Flowing trails in supercruise and a hyperspace tunnel. Uses a still, subtle effect when reduced motion is preferred.</p></div><button id="travel-toggle" class="switch" role="switch" aria-checked="true" aria-label="Travel effects"><span></span></button></div>
+    <div class="setting-row"><div><h3>Keep on top</h3><p>Keep the 3D window above other desktop windows.</p></div><button id="topmost-toggle" class="switch" role="switch" aria-checked="false" aria-label="Keep on top"><span></span></button></div>
+    <div class="settings-note"><svg><use href="#i-check"/></svg><p>Settings and caches are stored in <code>%LOCALAPPDATA%\EDShieldCallout</code>. Six ships have Blender-authored base-hull prototypes; 35 selections remain stylized. The ship models are works in progress, not certified game-exact meshes.</p></div>
+    <div class="dialog-about"><span>ED Shield Callout <span id="app-version"></span></span><span>3D desktop edition · GPL-3.0-or-later code</span></div>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>
